@@ -513,12 +513,30 @@ function installVfs() {
 }
 
 function fitCanvas() {
-  const wrapH = window.innerHeight - 46;
-  const scale = Math.min(window.innerWidth / canvas.width, wrapH / canvas.height);
+  // 画布铺满视口：16:9 内容按 contain 缩放，剩余部分由同色黑底吸收，视觉上无边框。
+  const scale = Math.min(window.innerWidth / canvas.width, window.innerHeight / canvas.height);
   const width = Math.max(320, Math.floor(canvas.width * scale));
   const height = Math.max(180, Math.floor(canvas.height * scale));
   canvas.style.width = `${width}px`;
   canvas.style.height = `${height}px`;
+}
+
+// 控制条自动淡出：鼠标/触摸活动时显示，静止 2.2s 后隐到 16% 不透明度。
+function initToolbarAutoHide() {
+  const toolbar = document.getElementById("toolbar");
+  let timer = 0;
+  const poke = () => {
+    toolbar.classList.add("show");
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const busy = toolbar.matches(":hover") || toolbar.matches(":focus-within");
+      if (!busy) toolbar.classList.remove("show");
+    }, 2200);
+  };
+  window.addEventListener("pointermove", poke, { passive: true });
+  window.addEventListener("pointerdown", poke, { passive: true });
+  window.addEventListener("keydown", poke, { passive: true });
+  poke();
 }
 
 async function boot() {
@@ -542,6 +560,7 @@ async function boot() {
     await new Promise((resolve) => requestAnimationFrame(resolve));
 
     fitCanvas();
+    initToolbarAutoHide();
     module.start_sena_from_directory("sena-canvas", "[]", nls);
 
     state.started = true;
