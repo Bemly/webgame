@@ -66,7 +66,10 @@ python3 tools/pack_game.py "<游戏目录路径>" [输出目录] [--pal-dll=<Pal
 ./frontend/start.sh          # 默认 8123
 ```
 
-打开 <http://127.0.0.1:8123/>。
+打开 <https://localhost:8123/>。
+
+首次需要证书：`./scripts/gen-cert.sh`（写入 `frontend/.certs/`，不入库）。
+手机访问用 `https://<本机IP>:8123/`，自签警告选「继续访问」。
 
 **必须**在浏览器里启用 `DecompressionStream('zstd')`。Zen/Firefox 需在 `about:config` 打开
 `dom.compression_streams.zstd.enabled`；否则第一次解压就报错。

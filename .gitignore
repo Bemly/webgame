@@ -14,3 +14,6 @@ __pycache__/
 /softpal/**/*.ogg
 /softpal/**/*.dat
 /softpal/samples/
+
+# 本地 HTTPS 证书（含私钥，按机器生成）
+/softpal/frontend/.certs/

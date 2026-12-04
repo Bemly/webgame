@@ -30,7 +30,8 @@ git submodule update --init --recursive
 ./scripts/apply-patches.sh          # 打补丁
 ./scripts/build-wasm.sh             # 编 wasm 到 frontend/pkg
 python3 tools/pack_game.py "<游戏目录>"   # 打包资源到 frontend/static
-./frontend/start.sh                 # 本地预览 http://127.0.0.1:8123/
+./scripts/gen-cert.sh               # 生成局域网 HTTPS 证书（首次）
+./frontend/start.sh                 # https://localhost:8123/
 ```
 
 细节见 [docs/BUILD.md](docs/BUILD.md)，运行时架构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -44,6 +45,21 @@ python3 tools/pack_game.py "<游戏目录>"   # 打包资源到 frontend/static
 
 `Pal.dll` 放在游戏目录 `_windows_only/dll/Pal.dll` 时打包脚本会自动找到；
 找不到只会告警，结果是注册版扩展调用降级为 Skip。
+
+## 手机 / 局域网
+
+`start.sh` 监听 `0.0.0.0`，启动时会打印本机地址。手机与电脑连同一 Wi-Fi 后打开：
+
+```
+https://<本机IP>:8123/
+```
+
+必须是 HTTPS：OPFS 缓存只在 secure context 下存在，`http://192.168.x.x` 会直接失败。
+自签证书第一次会弹警告，选「继续访问」即可（也可以把 `.certs/ca.crt` 装到手机上彻底免警告）。
+
+换网络后 IP 变化，重跑 `scripts/gen-cert.sh` 重签一次。
+
+移动端输入：轻点推进、长按 = 右键（隐藏 UI / 回退），竖屏会提示横屏。
 
 ## 依赖
 

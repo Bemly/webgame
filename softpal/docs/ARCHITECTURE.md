@@ -25,7 +25,7 @@ PAL 资源/封包解析、字体栅格化（`ab_glyph`）、TGA/PGD 解码、音
 python3 frontend/server.py 8123
 ```
 
-打开 <http://127.0.0.1:8123/>。
+打开 <https://localhost:8123/>。
 
 **前置条件**：浏览器要支持 `DecompressionStream('zstd')`。当前 Zen/Firefox 需在
 `about:config` 打开 `dom.compression_streams.zstd.enabled`（默认关闭）。没有这个特性时页面会

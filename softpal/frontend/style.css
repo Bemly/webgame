@@ -41,6 +41,11 @@ html, body {
   outline: none;
   cursor: pointer;
   image-rendering: auto;
+  /* 触摸：不要滚动/双击缩放/长按选择，全部交给游戏 */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* 载入层 */
@@ -153,6 +158,66 @@ html, body {
 
 #toolbar button:hover,
 #toolbar select:hover { border-color: #3b465c; }
+
+/* 窄屏：标题与说明文字挤占空间，直接隐藏，只留可操作控件 */
+@media (max-width: 640px) {
+  #toolbar { gap: 8px; padding: 0 10px; }
+  #toolbar label,
+  #game-title { display: none; }
+}
+
+/* 触屏：竖屏提示（不强制，可关） */
+#rotate-hint {
+  display: none;
+  position: fixed;
+  inset: 0;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(4px);
+  z-index: 45;
+}
+
+@media (orientation: portrait) and (pointer: coarse),
+       (orientation: portrait) and (max-width: 900px) {
+  #rotate-hint:not(.dismissed) { display: grid; }
+}
+
+.rotate-box {
+  width: min(300px, 82vw);
+  padding: 26px 22px 20px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  text-align: center;
+}
+
+.rotate-icon {
+  font-size: 34px;
+  line-height: 1;
+  color: var(--accent-2);
+  animation: rotate-nudge 2.4s ease-in-out infinite;
+}
+
+@keyframes rotate-nudge {
+  0%, 100% { transform: rotate(0deg); }
+  45% { transform: rotate(-90deg); }
+  55% { transform: rotate(-90deg); }
+}
+
+.rotate-title { margin-top: 14px; font-size: 15px; color: var(--text); }
+.rotate-sub { margin-top: 6px; font-size: 12px; color: var(--muted); }
+
+#rotate-dismiss {
+  margin-top: 18px;
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(29, 35, 47, 0.85);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
 
 /* 错误层 */
 #error-panel {
