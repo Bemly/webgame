@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""纯静态开发服务器（支持 HTTP Range）。
+"""纯静态开发服务器（HTTPS + HTTP Range）。
 
-仅用于本地预览：部署时把 web/ 整个目录丢给任意静态托管即可，
-资源全部由前端通过 game.spk 的 Range 分片拉取，不需要任何后端接口。
+前端通过 game.spk 的 Range 分片拉资源，OPFS 缓存要求 secure context，
+所以这里默认走 HTTPS（局域网手机访问也算安全上下文）。
 
 用法:
-    python3 server.py [端口]
+    python3 server.py [端口] [--host 0.0.0.0] [--http]
+
+证书：frontend/.certs/server.{crt,key}，用 scripts/gen-cert.sh 生成。
 """
 from __future__ import annotations
 
 import os
 import re
+import socket
+import ssl
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8123
+CERT_DIR = os.path.join(WEB_ROOT, ".certs")
+
+_argv = sys.argv[1:]
+HOST = "0.0.0.0"
+USE_TLS = "--http" not in _argv
+for _i, _arg in enumerate(_argv):
+    if _arg == "--host" and _i + 1 < len(_argv):
+        HOST = _argv[_i + 1]
+    elif _arg.startswith("--host="):
+        HOST = _arg.split("=", 1)[1]
+_port = next((a for a in _argv if a.isdigit()), None)
+PORT = int(_port) if _port else 8123
+SCHEME = "https" if USE_TLS else "http"
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -115,10 +131,48 @@ class Handler(BaseHTTPRequestHandler):
         self.serve_file(full)
 
 
+def lan_addresses() -> list[str]:
+    """枚举能用于局域网访问的本机 IPv4（不依赖 psutil）。"""
+    found: list[str] = []
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.settimeout(0.2)
+        probe.connect(("8.8.8.8", 80))
+        found.append(probe.getsockname()[0])
+        probe.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            address = info[4][0]
+            if address not in found and not address.startswith("127."):
+                found.append(address)
+    except OSError:
+        pass
+    return found
+
+
 def main() -> None:
     print(f"[sena-static] 根目录: {WEB_ROOT}")
-    print(f"[sena-static] 打开 http://127.0.0.1:{PORT}/")
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    if HOST in ("0.0.0.0", ""):
+        print(f"[sena-static] 本机:   {SCHEME}://localhost:{PORT}/")
+        for address in lan_addresses():
+            print(f"[sena-static] 局域网: {SCHEME}://{address}:{PORT}/")
+        print("[sena-static] 手机与电脑需在同一局域网；证书警告选「继续访问」即可。")
+    else:
+        print(f"[sena-static] 打开 {SCHEME}://{HOST}:{PORT}/")
+
+    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    if USE_TLS:
+        cert = os.path.join(CERT_DIR, "server.crt")
+        key = os.path.join(CERT_DIR, "server.key")
+        if not (os.path.isfile(cert) and os.path.isfile(key)):
+            sys.exit("[sena-static] 缺少证书：先运行 scripts/gen-cert.sh（或加 --http 走明文）")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    httpd.serve_forever()
 
 
 if __name__ == "__main__":

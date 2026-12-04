@@ -2,10 +2,35 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <title>Sena · 浏览器版</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%E2%99%A6%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./style.css" />
+  <script>
+    // 移动端自动播放策略：AudioContext 在首次用户手势前是 suspended，
+    // 引擎在 wasm 里自己 new AudioContext，这里 hook 构造收集实例并在手势时 resume。
+    (function () {
+      const Orig = window.AudioContext || window.webkitAudioContext;
+      if (!Orig) return;
+      const contexts = [];
+      function Patched(...args) {
+        const ctx = new Orig(...args);
+        contexts.push(ctx);
+        return ctx;
+      }
+      Patched.prototype = Orig.prototype;
+      window.AudioContext = Patched;
+      window.webkitAudioContext = Patched;
+      const unlock = () => {
+        for (const ctx of contexts) {
+          if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        }
+      };
+      for (const type of ["pointerdown", "touchend", "keydown"]) {
+        document.addEventListener(type, unlock, { capture: true, passive: true });
+      }
+    })();
+  </script>
 </head>
 <body>
   <div id="stage">
@@ -30,6 +55,15 @@
         </div>
       </div>
       <pre id="error-text"></pre>
+    </div>
+
+    <div id="rotate-hint">
+      <div class="rotate-box">
+        <div class="rotate-icon">⟳</div>
+        <div class="rotate-title">请横屏使用</div>
+        <div class="rotate-sub">竖屏时画面太小，看不清对白</div>
+        <button id="rotate-dismiss">仍然竖屏</button>
+      </div>
     </div>
 
     <div id="toolbar">

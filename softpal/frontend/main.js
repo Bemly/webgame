@@ -599,6 +599,8 @@ async function boot() {
 }
 
 window.addEventListener("resize", () => { if (state.started) fitCanvas(); });
+// 移动端地址栏收缩/展开只改 visualViewport，不触发 window.resize
+window.visualViewport?.addEventListener("resize", () => { if (state.started) fitCanvas(); });
 
 nlsSelect.value = localStorage.getItem("sena.nls") || "sjis";
 nlsSelect.addEventListener("change", () => {
@@ -617,6 +619,58 @@ document.getElementById("copy-error").addEventListener("click", () => {
 });
 
 canvas.addEventListener("click", () => canvas.focus());
+
+// 触屏：长按 = 鼠标右键（VN 里通常是隐藏 UI / 回退）。
+// 长按后必须吃掉浏览器补发的合成事件，否则会多推进一次对话。
+let longPressTimer = 0;
+let touchOrigin = null;
+let longPressFired = false;
+
+canvas.addEventListener("touchstart", (event) => {
+  if (event.touches.length !== 1) return;
+  const touch = event.touches[0];
+  touchOrigin = { x: touch.clientX, y: touch.clientY };
+  longPressFired = false;
+  clearTimeout(longPressTimer);
+  longPressTimer = setTimeout(() => {
+    longPressTimer = 0;
+    longPressFired = true;
+    const base = {
+      bubbles: true, cancelable: true, view: window,
+      clientX: touchOrigin.x, clientY: touchOrigin.y,
+    };
+    canvas.dispatchEvent(new MouseEvent("mousemove", base));
+    canvas.dispatchEvent(new MouseEvent("mousedown", { ...base, button: 2, buttons: 2 }));
+    canvas.dispatchEvent(new MouseEvent("mouseup", { ...base, button: 2, buttons: 0 }));
+  }, 520);
+}, { passive: true });
+
+canvas.addEventListener("touchmove", (event) => {
+  if (!touchOrigin || !event.touches.length) return;
+  const touch = event.touches[0];
+  if (Math.hypot(touch.clientX - touchOrigin.x, touch.clientY - touchOrigin.y) > 12) {
+    clearTimeout(longPressTimer);
+    longPressTimer = 0;
+  }
+}, { passive: true });
+
+canvas.addEventListener("touchend", (event) => {
+  clearTimeout(longPressTimer);
+  longPressTimer = 0;
+  touchOrigin = null;
+  if (longPressFired) {
+    longPressFired = false;
+    event.preventDefault(); // 取消随后的合成 mousedown/mouseup/click
+  }
+}, { passive: false });
+
+canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+const rotateHint = document.getElementById("rotate-hint");
+document.getElementById("rotate-dismiss")?.addEventListener("click", () => {
+  rotateHint?.classList.add("dismissed");
+});
+
 window.addEventListener("error", (event) => showError(event.error || event.message));
 window.addEventListener("unhandledrejection", (event) => showError(event.reason));
 
