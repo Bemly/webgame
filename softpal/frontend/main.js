@@ -61,8 +61,25 @@ function lookup(path) {
 // ---- 清单 ----
 async function loadManifest() {
   setStatus("正在读取游戏清单…", 4);
-  const response = await fetch(MANIFEST_URL, { cache: "no-cache" });
-  if (!response.ok) throw new Error(`清单读取失败: HTTP ${response.status}`);
+  let response;
+  try {
+    response = await fetch(MANIFEST_URL, { cache: "no-cache" });
+  } catch (err) {
+    throw new Error(
+      `读取 ${MANIFEST_URL} 失败：${err.message}\n` +
+      `请用本地服务打开页面（./start.sh），不要直接双击 index.html。`
+    );
+  }
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new Error(
+        `${MANIFEST_URL} 不存在。\n` +
+        `资源包是构建产物，不在仓库里，先打包：\n` +
+        `  python3 tools/pack_game.py "<游戏目录>" frontend/static`
+      );
+    }
+    throw new Error(`清单读取失败: HTTP ${response.status}`);
+  }
   const manifest = await response.json();
   if (manifest.format !== "spk1") throw new Error(`未知清单格式: ${manifest.format}`);
 
@@ -553,7 +570,12 @@ async function boot() {
     setStatus("正在加载 WASM 引擎…", 76);
     await new Promise((resolve) => requestAnimationFrame(resolve));
 
-    const module = await import("./pkg/pal_vm.js");
+    const module = await import("./pkg/pal_vm.js").catch(() => {
+      throw new Error(
+        `没有找到 ./pkg/pal_vm.js。\n` +
+        `wasm 引擎是构建产物，先编译：\n  ./scripts/build-wasm.sh`
+      );
+    });
     globalThis.__sena = module;
     await module.default();
     setStatus("正在启动游戏…", 88);
