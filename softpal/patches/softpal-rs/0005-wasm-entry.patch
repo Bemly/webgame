@@ -317,7 +317,7 @@ index 0000000..543f818
 +    eprintln!("shown {shown} instructions");
 +}
 diff --git a/crates/pal-vm/src/wasm_entry.rs b/crates/pal-vm/src/wasm_entry.rs
-index fa67ecb..8a916e0 100644
+index fa67ecb..cc935af 100644
 --- a/crates/pal-vm/src/wasm_entry.rs
 +++ b/crates/pal-vm/src/wasm_entry.rs
 @@ -26,9 +26,48 @@ pub fn start_sena_from_directory(
@@ -379,7 +379,7 @@ index fa67ecb..8a916e0 100644
  }
  
  struct WasmPlayer {
-@@ -93,11 +135,19 @@ impl WasmPlayer {
+@@ -93,11 +135,22 @@ impl WasmPlayer {
              .dyn_into::<CanvasRenderingContext2d>()
              .map_err(|_| JsValue::from_str("canvas context is not 2D"))?;
  
@@ -400,11 +400,14 @@ index fa67ecb..8a916e0 100644
 +                config.trace_buttons = true;
 +                config.trace_text = true;
 +            }
++            if trace_requested("input") {
++                config.trace_input = true;
++            }
 +            config
          })
          .map_err(|e| JsValue::from_str(&format!("create engine: {e:#}")))?;
  
-@@ -141,10 +191,17 @@ impl WasmPlayer {
+@@ -141,19 +194,60 @@ impl WasmPlayer {
          )?;
          self.context.put_image_data(&data, 0.0, 0.0)?;
          self.engine.input_begin_frame();
@@ -421,9 +424,56 @@ index fa67ecb..8a916e0 100644
 +            )));
 +        }
 +        Ok(terminal)
++    }
++
++    /// 画布的 CSS 旋转角（0/90/180/270），由宿主写在 `data-rotate` 上。
++    fn canvas_rotation(&self) -> i32 {
++        self.canvas
++            .get_attribute("data-rotate")
++            .and_then(|value| value.trim().parse::<i32>().ok())
++            .map(|value| ((value % 360) + 360) % 360)
++            .unwrap_or(0)
      }
  
      fn pointer_position(&self, event: &MouseEvent) -> (f64, f64) {
+         let rect = self.canvas.get_bounding_client_rect();
+-        let sx = self.canvas.width() as f64 / rect.width().max(1.0);
+-        let sy = self.canvas.height() as f64 / rect.height().max(1.0);
++        let buffer_w = self.canvas.width() as f64;
++        let buffer_h = self.canvas.height() as f64;
++        let rotation = self.canvas_rotation();
++
++        if rotation == 0 {
++            let sx = buffer_w / rect.width().max(1.0);
++            let sy = buffer_h / rect.height().max(1.0);
++            return (
++                (event.client_x() as f64 - rect.left()) * sx,
++                (event.client_y() as f64 - rect.top()) * sy,
++            );
++        }
++
++        // 旋转后 getBoundingClientRect 给的是外接矩形：90/270 时宽高互换。
++        let swapped = rotation % 180 != 0;
++        let elem_w = if swapped { rect.height() } else { rect.width() };
++        let elem_h = if swapped { rect.width() } else { rect.height() };
++        let center_x = rect.left() + rect.width() / 2.0;
++        let center_y = rect.top() + rect.height() / 2.0;
++
++        // 屏幕坐标是 y 向下，CSS rotate 为顺时针；把视口向量反旋转回元素本地坐标。
++        let (sin, cos) = (rotation as f64).to_radians().sin_cos();
++        let dx = event.client_x() as f64 - center_x;
++        let dy = event.client_y() as f64 - center_y;
++        let local_x = dx * cos + dy * sin + elem_w / 2.0;
++        let local_y = -dx * sin + dy * cos + elem_h / 2.0;
++
+         (
+-            (event.client_x() as f64 - rect.left()) * sx,
+-            (event.client_y() as f64 - rect.top()) * sy,
++            (local_x * buffer_w / elem_w.max(1.0)).clamp(0.0, buffer_w - 1.0),
++            (local_y * buffer_h / elem_h.max(1.0)).clamp(0.0, buffer_h - 1.0),
+         )
+     }
+ }
 diff --git a/crates/pal-vm/tests/operand_fixture.rs b/crates/pal-vm/tests/operand_fixture.rs
 index 8f2bac1..58a0801 100644
 --- a/crates/pal-vm/tests/operand_fixture.rs
