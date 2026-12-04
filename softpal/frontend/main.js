@@ -26,6 +26,7 @@ const state = {
   started: false,
   readCount: 0,
   readBytes: 0,
+  rotation: 0,
 };
 
 function setStatus(text, progress) {
@@ -530,12 +531,39 @@ function installVfs() {
 }
 
 function fitCanvas() {
-  // 画布铺满视口：16:9 内容按 contain 缩放，剩余部分由同色黑底吸收，视觉上无边框。
-  const scale = Math.min(window.innerWidth / canvas.width, window.innerHeight / canvas.height);
-  const width = Math.max(320, Math.floor(canvas.width * scale));
-  const height = Math.max(180, Math.floor(canvas.height * scale));
+  // 画布铺满视口：16:9 内容按 contain 缩放，剩余部分由同色黑底吸收。
+  // 旋转 90/270 时，可用宽高互换（旋转后占的是另一条边）。
+  const rotation = state.rotation;
+  const swapped = rotation % 180 !== 0;
+  const availW = swapped ? window.innerHeight : window.innerWidth;
+  const availH = swapped ? window.innerWidth : window.innerHeight;
+
+  const scale = Math.min(availW / canvas.width, availH / canvas.height);
+  const width = Math.max(1, Math.min(availW, Math.floor(canvas.width * scale)));
+  const height = Math.max(1, Math.min(availH, Math.floor(canvas.height * scale)));
+
   canvas.style.width = `${width}px`;
   canvas.style.height = `${height}px`;
+  canvas.style.maxWidth = `${availW}px`;
+  canvas.style.maxHeight = `${availH}px`;
+  canvas.style.transform = rotation ? `rotate(${rotation}deg)` : "";
+  canvas.dataset.rotate = String(rotation);
+}
+
+function setRotation(degrees, persist = true) {
+  state.rotation = ((degrees % 360) + 360) % 360;
+  if (persist) localStorage.setItem("sena.rotation", String(state.rotation));
+  fitCanvas();
+}
+
+// 竖屏且窄屏（手机）默认把画面转 90°，当成横屏铺满；用户手动改过就以手动为准。
+function initialRotation() {
+  const saved = localStorage.getItem("sena.rotation");
+  if (saved !== null) {
+    const value = Number(saved);
+    if (Number.isFinite(value)) return ((value % 360) + 360) % 360;
+  }
+  return window.matchMedia("(orientation: portrait) and (max-width: 900px)").matches ? 90 : 0;
 }
 
 // 控制条自动淡出：鼠标/触摸活动时显示，静止 2.2s 后隐到 16% 不透明度。
@@ -581,6 +609,7 @@ async function boot() {
     setStatus("正在启动游戏…", 88);
     await new Promise((resolve) => requestAnimationFrame(resolve));
 
+    state.rotation = initialRotation();
     fitCanvas();
     initToolbarAutoHide();
     module.start_sena_from_directory("sena-canvas", "[]", nls);
@@ -602,6 +631,14 @@ window.addEventListener("resize", () => { if (state.started) fitCanvas(); });
 // 移动端地址栏收缩/展开只改 visualViewport，不触发 window.resize
 window.visualViewport?.addEventListener("resize", () => { if (state.started) fitCanvas(); });
 
+// 屏幕方向真的变了（可旋转设备）：用户没手动指定过角度，就重新按方向取默认值
+window.addEventListener("orientationchange", () => {
+  if (localStorage.getItem("sena.rotation") === null) {
+    state.rotation = initialRotation();
+    if (state.started) fitCanvas();
+  }
+});
+
 nlsSelect.value = localStorage.getItem("sena.nls") || "sjis";
 nlsSelect.addEventListener("change", () => {
   localStorage.setItem("sena.nls", nlsSelect.value);
@@ -609,6 +646,7 @@ nlsSelect.addEventListener("change", () => {
 });
 
 document.getElementById("reload").addEventListener("click", () => window.location.reload());
+document.getElementById("rotate").addEventListener("click", () => setRotation(state.rotation + 90));
 document.getElementById("fullscreen").addEventListener("click", () => {
   if (document.fullscreenElement) document.exitFullscreen();
   else document.documentElement.requestFullscreen();
@@ -665,11 +703,6 @@ canvas.addEventListener("touchend", (event) => {
 }, { passive: false });
 
 canvas.addEventListener("contextmenu", (event) => event.preventDefault());
-
-const rotateHint = document.getElementById("rotate-hint");
-document.getElementById("rotate-dismiss")?.addEventListener("click", () => {
-  rotateHint?.classList.add("dismissed");
-});
 
 window.addEventListener("error", (event) => showError(event.error || event.message));
 window.addEventListener("unhandledrejection", (event) => showError(event.reason));
