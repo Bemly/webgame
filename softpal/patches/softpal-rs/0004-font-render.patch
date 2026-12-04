@@ -1,0 +1,124 @@
+diff --git a/crates/pal-vm/src/font.rs b/crates/pal-vm/src/font.rs
+index 89258c9..9223568 100644
+--- a/crates/pal-vm/src/font.rs
++++ b/crates/pal-vm/src/font.rs
+@@ -143,7 +143,15 @@ impl PalFontSystem {
+     }
+ 
+     pub fn set_color(&mut self, color: u32, effect_color: u32) {
+-        self.color = color;
++        // Script `set_font_color` passes a bare 0xRRGGBB value. Glyph alpha is
++        // a separate channel in this engine (`TextAlpha`), so leaving the top
++        // byte at zero erases every glyph while the layout still measures
++        // correctly.
++        self.color = if color & 0xFF00_0000 == 0 {
++            color | 0xFF00_0000
++        } else {
++            color
++        };
+         self.effect_color = effect_color;
+     }
+ 
+@@ -336,6 +344,13 @@ impl PalFontSystem {
+             }
+         }
+         let font_size = self.layout_font_size();
++        log::debug!(
++            "[trace-font] rasterize len={} font_size={} bitmap={} profile={:?}",
++            text.chars().count(),
++            font_size,
++            self.bitmap(text).is_some(),
++            self.profile
++        );
+         if let Some(font) = self.bitmap(text) {
+             let cell_height = font.height(font_size);
+             let mut width = 0_i32;
+@@ -459,6 +474,15 @@ impl PalFontSystem {
+                 let (source_width, source_height, source) =
+                     self.fallback
+                         .rasterize_line(line, size, [255; 4]);
++                log::debug!(
++                    "[trace-font] fallback size={size} surface={}x{} alpha_sum={} color=0x{:08X} effect=0x{:08X} profile={:?}",
++                    source_width,
++                    source_height,
++                    source.chunks_exact(4).map(|p| u32::from(p[3])).sum::<u32>(),
++                    self.color,
++                    self.effect_color,
++                    self.profile
++                );
+                 // ab_glyph is a portable face substitute, not GDI. Quantize its
+                 // coverage into PAL's six-bit input before using native kernels.
+                 let coverage: Vec<_> = source
+diff --git a/crates/pal-vm/src/font/raster.rs b/crates/pal-vm/src/font/raster.rs
+index f9f85a5..f284116 100644
+--- a/crates/pal-vm/src/font/raster.rs
++++ b/crates/pal-vm/src/font/raster.rs
+@@ -41,9 +41,15 @@ pub(super) fn draw_glyph(
+     effect: u16,
+     profile: PalFontProfile,
+ ) {
+-    if effect > 3 || (effect == 3 && profile == PalFontProfile::Koikake) {
+-        return;
+-    }
++    // An effect the portable rasterizer cannot express must not erase the line:
++    // the localized profile asks for the diamond outline (mode 3), and returning
++    // here left every glyph transparent while the layout still measured fine.
++    let effect = if effect > 3 || (effect == 3 && profile == PalFontProfile::Koikake) {
++        log::debug!("[trace-font] glyph effect {effect} unsupported for {profile:?}; drawing plain");
++        0
++    } else {
++        effect
++    };
+     let foreground_offset = if effect == 3 { 2 } else { 1 };
+     let mut stamp = |offset_x: i32, offset_y: i32, color: u32, mode: Stamp| {
+         for source_y in 0..coverage_height {
+diff --git a/crates/pal-vm/src/renderer/mod.rs b/crates/pal-vm/src/renderer/mod.rs
+index a72392a..6306714 100644
+--- a/crates/pal-vm/src/renderer/mod.rs
++++ b/crates/pal-vm/src/renderer/mod.rs
+@@ -796,7 +796,7 @@ mod tests {
+             generation: 1,
+             width: 2,
+             height: 1,
+-            pixels: Arc::from([255, 0, 0, 255, 0, 0, 255, 255]),
++            pixels: Arc::from(vec![255, 0, 0, 255, 0, 0, 255, 255]),
+         };
+         let mut smooth = [0; 4];
+         draw_textured_rect(&mut smooth, 4, 1, &texture, [2.0, 1.0], &test_sprite(true));
+@@ -823,7 +823,7 @@ mod tests {
+             generation: 1,
+             width: 2,
+             height: 1,
+-            pixels: Arc::from([255, 0, 0, 255, 0, 0, 255, 0]),
++            pixels: Arc::from(vec![255, 0, 0, 255, 0, 0, 255, 0]),
+         };
+         let middle = sample_bilinear(&texture, 0.5, 0.0, [0, 0, 1, 0]);
+         assert_eq!(&middle[..3], &[255, 0, 0]);
+diff --git a/crates/pal-vm/src/renderer/raster_tests.rs b/crates/pal-vm/src/renderer/raster_tests.rs
+index 90a2dc9..9ae2170 100644
+--- a/crates/pal-vm/src/renderer/raster_tests.rs
++++ b/crates/pal-vm/src/renderer/raster_tests.rs
+@@ -236,7 +236,7 @@ fn raster_gpu_readback_matches_cpu_reference() {
+                             });
+                         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                         rx.recv().unwrap().unwrap();
+-                        let actual = readback.slice(..).get_mapped_range().to_vec();
++                        let actual = readback.slice(..).get_mapped_range().expect("mapped range").to_vec();
+                         readback.unmap();
+                         let mut scene = FrameScene::boot().with_logical_size(64, 64);
+                         scene.clear_color = [80.0 / 255.0, 40.0 / 255.0, 160.0 / 255.0, 1.0];
+diff --git a/crates/pal-vm/src/runtime/font_resource.rs b/crates/pal-vm/src/runtime/font_resource.rs
+index 6fb366e..62b4b22 100644
+--- a/crates/pal-vm/src/runtime/font_resource.rs
++++ b/crates/pal-vm/src/runtime/font_resource.rs
+@@ -88,6 +88,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
++            text_tunnel: false,
++            uif_substitution: None,
+             point_table: PointTable::parse(&[]).unwrap(),
+             graphic_index: None,
+         }

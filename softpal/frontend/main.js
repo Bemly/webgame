@@ -1,0 +1,582 @@
+// 浏览器端 SoftPAL（pal-vm WASM）：纯静态分发 + OPFS 缓存 + 引擎内同步 VFS。
+//
+// 资源链路：static/game.spk（逐条目 zstd 帧）--DecompressionStream('zstd')--> OPFS
+// 单文件 game.bin -> blob URL -> 同步 XHR Range（引擎以阻塞方式读取）。
+// 首次访问下载并解压落盘，之后直接用缓存，不再走网络。
+const canvas = document.getElementById("sena-canvas");
+const overlay = document.getElementById("overlay");
+const statusEl = document.getElementById("status");
+const progressBar = document.getElementById("progress-bar");
+const errorPanel = document.getElementById("error-panel");
+const errorText = document.getElementById("error-text");
+const nlsSelect = document.getElementById("nls");
+
+const BUNDLE_URL = "./static/game.spk";
+const MANIFEST_URL = "./static/game.json";
+const CACHE_DIR = "sena-cache-v1";
+const CACHE_FILE = "game.bin";
+const CACHE_STATE = "state.json";
+
+const state = {
+  manifest: null,
+  byPath: new Map(),
+  byLower: new Map(),
+  dirs: new Map(),
+  blobURL: null,
+  started: false,
+  readCount: 0,
+  readBytes: 0,
+};
+
+function setStatus(text, progress) {
+  statusEl.textContent = text;
+  if (typeof progress === "number") {
+    progressBar.style.width = `${Math.max(4, Math.min(100, progress))}%`;
+  }
+}
+
+function showError(error) {
+  if (!error) return;
+  const text = error && error.stack ? error.stack : String(error);
+  if (!text || text === "undefined" || text === "[object Event]") return;
+  errorText.textContent = text;
+  errorPanel.hidden = false;
+  console.error(error);
+}
+
+function normPath(path) {
+  return String(path || "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part && part !== ".")
+    .join("/");
+}
+
+function lookup(path) {
+  const normalized = normPath(path);
+  if (!normalized) return null;
+  return state.byPath.get(normalized) || state.byLower.get(normalized.toLowerCase()) || null;
+}
+
+// ---- 清单 ----
+async function loadManifest() {
+  setStatus("正在读取游戏清单…", 4);
+  const response = await fetch(MANIFEST_URL, { cache: "no-cache" });
+  if (!response.ok) throw new Error(`清单读取失败: HTTP ${response.status}`);
+  const manifest = await response.json();
+  if (manifest.format !== "spk1") throw new Error(`未知清单格式: ${manifest.format}`);
+
+  for (const entry of manifest.entries) {
+    const path = normPath(entry.p);
+    state.byPath.set(path, entry);
+    state.byLower.set(path.toLowerCase(), entry);
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = parts.slice(0, i).join("/");
+      if (!state.dirs.has(dir)) state.dirs.set(dir, new Set());
+      state.dirs.get(dir).add(parts[i]);
+    }
+  }
+
+  state.manifest = manifest;
+  return manifest;
+}
+
+// ---- OPFS 缓存：解压后的游戏资源平铺成一个文件，按条目偏移写入 ----
+async function cacheDir() {
+  if (!navigator.storage || !navigator.storage.getDirectory) {
+    throw new Error("当前浏览器不支持 OPFS，无法缓存游戏资源");
+  }
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle(CACHE_DIR, { create: true });
+}
+
+async function readCacheState(dir) {
+  try {
+    const handle = await dir.getFileHandle(CACHE_STATE);
+    return JSON.parse(await (await handle.getFile()).text());
+  } catch {
+    return null;
+  }
+}
+
+async function writeCacheState(dir, value) {
+  const handle = await dir.getFileHandle(CACHE_STATE, { create: true });
+  const writable = await handle.createWritable();
+  await writable.write(JSON.stringify(value));
+  await writable.close();
+}
+
+async function inflateFrame(response, entry) {
+  if (entry.m === 0) {
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  if (!response.body) throw new Error(`响应无 body: ${entry.p}`);
+  const reader = response.body.pipeThrough(new DecompressionStream("zstd")).getReader();
+  const out = new Uint8Array(entry.n);
+  let filled = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (filled + value.byteLength > out.length) {
+      throw new Error(`解压数据超出声明大小: ${entry.p}`);
+    }
+    out.set(value, filled);
+    filled += value.byteLength;
+  }
+  if (filled !== entry.n) {
+    throw new Error(`解压长度不符: ${entry.p} ${filled} != ${entry.n}`);
+  }
+  return out;
+}
+
+/// 返回可直接用于同步 XHR 的 blob URL。
+async function ensureBundle(manifest) {
+  const dir = await cacheDir();
+  const handle = await dir.getFileHandle(CACHE_FILE, { create: true });
+  const cached = await readCacheState(dir);
+  const ordered = manifest.entries.slice().sort((a, b) => a.o - b.o);
+
+  let done = 0;
+  if (cached && cached.version === manifest.version && cached.packed === manifest.packed) {
+    done = Math.min(cached.done | 0, ordered.length);
+  }
+
+  if (done < ordered.length) {
+    if (done === 0) {
+      setStatus(`首次载入：准备下载 ${(manifest.packed / 1048576).toFixed(1)} MB…`, 6);
+    } else {
+      setStatus(`继续下载：已完成 ${done}/${ordered.length} 个资源`, 6);
+    }
+    const writable = await handle.createWritable({ keepExistingData: done > 0 });
+    try {
+      for (let index = done; index < ordered.length; index += 1) {
+        const entry = ordered[index];
+        const end = entry.o + entry.c - 1;
+        const response = await fetch(BUNDLE_URL, {
+          headers: { Range: `bytes=${entry.o}-${end}` },
+          cache: "no-store",
+        });
+        if (response.status !== 206) {
+          throw new Error(`资源分片下载失败 HTTP ${response.status}: ${entry.p}`);
+        }
+        const raw = await inflateFrame(response, entry);
+        await writable.write({ type: "write", position: entry.r, data: raw });
+        done = index + 1;
+        await writeCacheState(dir, {
+          version: manifest.version,
+          packed: manifest.packed,
+          done,
+        });
+        const ratio = (entry.o + entry.c) / manifest.packed;
+        setStatus(
+          `正在解包资源 ${done}/${ordered.length} · ${entry.p} ` +
+            `(${((entry.o + entry.c) / 1048576).toFixed(1)} / ${(manifest.packed / 1048576).toFixed(1)} MB)`,
+          8 + ratio * 62,
+        );
+      }
+    } finally {
+      await writable.close();
+    }
+  } else {
+    setStatus("命中本地缓存…", 70);
+  }
+
+  const file = await handle.getFile();
+  if (file.size < manifest.raw) {
+    // 缓存被截断（配额回收/写入中断）：作废标记，让下次重新解包。
+    await writeCacheState(dir, { version: "", packed: 0, done: 0 });
+    throw new Error(`本地缓存不完整：${file.size} < ${manifest.raw}，请刷新重试`);
+  }
+  state.blobURL = URL.createObjectURL(file);
+  return state.blobURL;
+}
+
+// ---- 引擎同步读取（wasm 内阻塞调用） ----
+function readRangeSync(path, offset, length) {
+  const entry = lookup(path);
+  if (!entry) throw new Error(`Sena 文件不存在: ${path}`);
+
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const want = Math.max(0, Math.floor(Number(length) || 0));
+  const end = Math.min(entry.n, start + want);
+  const span = Math.max(0, end - start);
+  if (span === 0) return new Uint8Array(0);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("GET", state.blobURL, false);
+  xhr.overrideMimeType("text/plain; charset=x-user-defined");
+  xhr.setRequestHeader("Range", `bytes=${entry.r + start}-${entry.r + end - 1}`);
+  xhr.send(null);
+  if (xhr.status !== 206) {
+    throw new Error(`Range 读取失败 HTTP ${xhr.status}: ${path}`);
+  }
+
+  const text = xhr.responseText || "";
+  state.readCount += 1;
+  state.readBytes += text.length;
+
+  const out = new Uint8Array(span);
+  for (let i = 0; i < out.length; i += 1) out[i] = text.charCodeAt(i) & 0xff;
+  return out;
+}
+
+// ---- 存档：wasm 无文件系统，存 localStorage ----
+const SAVE_PREFIX = "sena.save:";
+const SAVE_LIMIT = 4.5 * 1024 * 1024;
+
+function bytesToBase64(bytes) {
+  const chunk = 0x8000;
+  let text = "";
+  for (let i = 0; i < bytes.length; i += chunk) {
+    text += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(text);
+}
+
+function base64ToBytes(text) {
+  const raw = atob(text);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function saveKey(path) {
+  return SAVE_PREFIX + normPath(path);
+}
+
+function installSaveStore() {
+  globalThis.senaHostSaveBlob = (path, bytes) => {
+    const key = saveKey(path);
+    if (bytes.length > SAVE_LIMIT) {
+      console.warn(`存档过大，无法持久化: ${path} (${bytes.length} 字节)`);
+      return false;
+    }
+    try {
+      localStorage.setItem(key, bytesToBase64(bytes));
+      return true;
+    } catch (error) {
+      console.warn("存档写入失败", path, error);
+      return false;
+    }
+  };
+
+  globalThis.senaHostLoadBlob = (path) => {
+    const text = localStorage.getItem(saveKey(path));
+    if (text === null) return undefined;
+    try {
+      return base64ToBytes(text);
+    } catch (error) {
+      console.warn("存档读取失败", path, error);
+      return undefined;
+    }
+  };
+
+  globalThis.senaHostHasBlob = (path) => localStorage.getItem(saveKey(path)) !== null;
+
+  globalThis.senaHostRemoveBlob = (path) => {
+    localStorage.removeItem(saveKey(path));
+    return true;
+  };
+}
+
+// ---- AVIF 静图：浏览器原生解码（异步），引擎下一帧重试同一次调用 ----
+const imageReady = new Map();
+const imageInflight = new Set();
+
+function imageKey(bytes) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const byte = bytes[i];
+    h1 = Math.imul(h1 ^ byte, 0x01000193);
+    h2 = Math.imul(h2 + byte, 0x85ebca6b) ^ (h2 >>> 13);
+  }
+  return `${bytes.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function imageMime(bytes) {
+  if (bytes[0] === 0x89 && bytes[1] === 0x50) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+  return "image/avif";
+}
+
+async function decodeImage(key, bytes) {
+  try {
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: imageMime(bytes) }));
+    const surface = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const ctx = surface.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    const pixels = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    const packed = new Uint8Array(8 + pixels.length);
+    const view = new DataView(packed.buffer);
+    view.setUint32(0, bitmap.width, true);
+    view.setUint32(4, bitmap.height, true);
+    packed.set(pixels, 8);
+    bitmap.close();
+    return packed;
+  } catch (error) {
+    console.error("AVIF 解码失败", error);
+    return new Uint8Array(0);
+  }
+}
+
+// ---- MP4 元数据：wasm 侧要 "W H 帧时长ms" ----
+function fourCC(view, offset) {
+  return String.fromCharCode(
+    view.getUint8(offset),
+    view.getUint8(offset + 1),
+    view.getUint8(offset + 2),
+    view.getUint8(offset + 3),
+  );
+}
+
+function eachBox(view, start, end, visit) {
+  let cursor = start;
+  while (cursor + 8 <= end) {
+    let size = view.getUint32(cursor);
+    let header = 8;
+    if (size === 1) {
+      if (cursor + 16 > end) return;
+      size = Number(view.getBigUint64(cursor + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = end - cursor;
+    }
+    if (size < header || cursor + size > end) return;
+    if (visit(fourCC(view, cursor + 4), cursor + header, cursor + size) === true) return;
+    cursor += size;
+  }
+}
+
+function mp4Meta(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let width = 0;
+  let height = 0;
+  let timescale = 0;
+  let sampleDelta = 0;
+
+  const walk = (start, end) => {
+    eachBox(view, start, end, (type, body, bodyEnd) => {
+      if (type === "moov" || type === "trak" || type === "mdia" || type === "minf" || type === "stbl") {
+        walk(body, bodyEnd);
+      } else if (type === "mdhd") {
+        const version = view.getUint8(body);
+        const offset = body + (version === 1 ? 20 : 12);
+        if (offset + 4 <= bodyEnd) timescale = view.getUint32(offset);
+      } else if (type === "stts") {
+        if (body + 16 <= bodyEnd && view.getUint32(body + 4) > 0) {
+          sampleDelta = view.getUint32(body + 12);
+        }
+      } else if (type === "stsd") {
+        const entry = body + 8;
+        if (entry + 36 <= bodyEnd) {
+          width = view.getUint16(entry + 32);
+          height = view.getUint16(entry + 34);
+        }
+      }
+    });
+  };
+  walk(0, view.byteLength);
+
+  if (!width || !height || !timescale || !sampleDelta) return null;
+  const frameMs = Math.max(1, Math.round((sampleDelta * 1000) / timescale));
+  return `${width} ${height} ${frameMs}`;
+}
+
+function installVfs() {
+  globalThis.senaFileExists = (path) => lookup(path) !== null;
+  globalThis.senaFileSize = (path) => {
+    const entry = lookup(path);
+    return entry ? entry.n : -1;
+  };
+  globalThis.senaReadFile = (path) => {
+    const entry = lookup(path);
+    if (!entry) throw new Error(`Sena 文件不存在: ${path}`);
+    return readRangeSync(path, 0, entry.n);
+  };
+  globalThis.senaReadRange = (path, offset, length) => readRangeSync(path, offset, length);
+
+  globalThis.senaImageRequest = (bytes) => {
+    const key = imageKey(bytes);
+    const ready = imageReady.get(key);
+    if (ready !== undefined) return ready;
+    if (!imageInflight.has(key)) {
+      imageInflight.add(key);
+      decodeImage(key, bytes.slice()).then((packed) => {
+        imageInflight.delete(key);
+        imageReady.set(key, packed);
+      });
+    }
+    return null; // 还没解完：引擎回卷重试
+  };
+
+  // 视频桥：H.264/HEVC-in-MP4 由 <video> 原生硬解；rVFC 抓帧经
+  // senaVideoWriteView 直接写 wasm 共享槽（无逐帧 base64 往返）。
+  const videoBridge = new Map();
+  globalThis.senaVideoPrepare = (name, bytes) => {
+    const meta = mp4Meta(bytes);
+    if (!meta) return null;
+    const parts = meta.split(" ").map(Number);
+    const w = parts[0], h = parts[1], durMs = parts[2];
+    const st = {
+      video: null, width: w, height: h, fps: 1000 / Math.max(durMs, 1),
+      latestIdx: -1, latestPts: -1, started: false,
+    };
+    const blob = new Blob([bytes], { type: "video/mp4" });
+    const v = document.createElement("video");
+    v.src = URL.createObjectURL(blob);
+    v.muted = false;
+    v.playsInline = true;
+    v.preload = "auto";
+    v.style.cssText = "position:fixed;left:-10px;top:-10px;width:2px;height:2px;opacity:0;pointer-events:none";
+    document.body.appendChild(v);
+    st.video = v;
+    v.addEventListener("loadedmetadata", () => {
+      if (st.started) return;
+      st.started = true;
+      if (globalThis.__sena && globalThis.__sena.senaVideoWriteView) {
+        st.writeView = globalThis.__sena.senaVideoWriteView(name, w * h * 4);
+      }
+      v.play().catch((err) => console.error("[trace-video] play failed:", err));
+      const onFrame = () => {
+        const cur = videoBridge.get(name);
+        if (!cur || cur.video !== v) return;
+        const idx = Math.round(v.currentTime * st.fps);
+        const pts = Math.round(v.currentTime * 1000);
+        if (!st.canvas) {
+          st.canvas = new OffscreenCanvas(st.width, st.height);
+          st.ctx = st.canvas.getContext("2d", { willReadFrequently: true });
+        }
+        st.ctx.drawImage(v, 0, 0, st.width, st.height);
+        const data = st.ctx.getImageData(0, 0, st.width, st.height).data;
+        if (st.writeView) {
+          st.writeView.set(data);
+          if (globalThis.__sena && globalThis.__sena.senaVideoFrameCommit) {
+            globalThis.__sena.senaVideoFrameCommit(name, idx, pts);
+          }
+          st.latestIdx = idx;
+          st.latestPts = pts;
+        }
+        if (!v.paused && !v.ended) v.requestVideoFrameCallback(onFrame);
+      };
+      st.onFrame = onFrame;
+      v.requestVideoFrameCallback(onFrame);
+    });
+    v.addEventListener("ended", () => { st.latestIdx = -2; });
+    videoBridge.set(name, st);
+    return meta;
+  };
+  globalThis.senaVideoFrame = (name) => {
+    const st = videoBridge.get(name);
+    if (!st || !st.video) return "ENDED";
+    if (st.video.ended || st.latestIdx === -2) return "ENDED";
+    if (st.latestIdx < 0) return "EMPTY";
+    return st.latestIdx + " " + st.latestPts;
+  };
+  globalThis.senaVideoRewind = (name) => {
+    const st = videoBridge.get(name);
+    if (!st || !st.video) return null;
+    st.latestIdx = -1;
+    st.latestPts = -1;
+    st.video.currentTime = 0;
+    st.video.play()
+      .then(() => { if (st.onFrame) st.video.requestVideoFrameCallback(st.onFrame); })
+      .catch((err) => console.error("[trace-video] rewind play failed:", err));
+    return "OK";
+  };
+  globalThis.senaVideoSync = (name, playing, db) => {
+    const st = videoBridge.get(name);
+    if (!st || !st.video) return null;
+    if (!playing) {
+      if (!st.video.paused) st.video.pause();
+    } else if (st.video.paused && !st.video.ended && st.started) {
+      st.video.play()
+        .then(() => { if (st.onFrame) st.video.requestVideoFrameCallback(st.onFrame); })
+        .catch((err) => console.error("[trace-video] sync play failed:", err));
+    }
+    if (!Number.isNaN(db) && st.lastDb !== db) {
+      st.lastDb = db;
+      st.video.volume = Math.min(1, Math.max(0, Math.pow(10, db / 20)));
+    }
+    return "OK";
+  };
+
+  globalThis.senaListDir = (path) => {
+    const dir = normPath(path);
+    const children = state.dirs.get(dir);
+    return children ? Array.from(children).sort() : [];
+  };
+
+  globalThis.senaKnownFileCount = () => state.byPath.size;
+}
+
+function fitCanvas() {
+  const wrapH = window.innerHeight - 46;
+  const scale = Math.min(window.innerWidth / canvas.width, wrapH / canvas.height);
+  const width = Math.max(320, Math.floor(canvas.width * scale));
+  const height = Math.max(180, Math.floor(canvas.height * scale));
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+}
+
+async function boot() {
+  const nls = nlsSelect.value;
+  try {
+    const manifest = await loadManifest();
+    document.getElementById("game-title").textContent = manifest.title || "Sena Web";
+    document.title = `${manifest.title || "Sena"} · 浏览器版`;
+
+    await ensureBundle(manifest);
+    installVfs();
+    installSaveStore();
+
+    setStatus("正在加载 WASM 引擎…", 76);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+
+    const module = await import("./pkg/pal_vm.js");
+    globalThis.__sena = module;
+    await module.default();
+    setStatus("正在启动游戏…", 88);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+
+    fitCanvas();
+    module.start_sena_from_directory("sena-canvas", "[]", nls);
+
+    state.started = true;
+    setStatus("进入游戏…", 96);
+    setTimeout(() => {
+      overlay.classList.add("hidden");
+      canvas.focus();
+      setTimeout(() => { overlay.style.display = "none"; }, 400);
+    }, 600);
+  } catch (error) {
+    setStatus("启动失败", 100);
+    showError(error);
+  }
+}
+
+window.addEventListener("resize", () => { if (state.started) fitCanvas(); });
+
+nlsSelect.value = localStorage.getItem("sena.nls") || "sjis";
+nlsSelect.addEventListener("change", () => {
+  localStorage.setItem("sena.nls", nlsSelect.value);
+  window.location.reload();
+});
+
+document.getElementById("reload").addEventListener("click", () => window.location.reload());
+document.getElementById("fullscreen").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+});
+document.getElementById("dismiss-error").addEventListener("click", () => { errorPanel.hidden = true; });
+document.getElementById("copy-error").addEventListener("click", () => {
+  navigator.clipboard.writeText(errorText.textContent || "").catch(() => {});
+});
+
+canvas.addEventListener("click", () => canvas.focus());
+window.addEventListener("error", (event) => showError(event.error || event.message));
+window.addEventListener("unhandledrejection", (event) => showError(event.reason));
+
+boot();

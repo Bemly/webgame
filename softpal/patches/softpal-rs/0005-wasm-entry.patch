@@ -1,0 +1,490 @@
+diff --git a/crates/pal-script/examples/dump_ext.rs b/crates/pal-script/examples/dump_ext.rs
+new file mode 100644
+index 0000000..d5a9b43
+--- /dev/null
++++ b/crates/pal-script/examples/dump_ext.rs
+@@ -0,0 +1,147 @@
++//! Dump every extcall site in a SoftPAL Sv20 script with argument guesses.
++//!
++//! Usage: cargo run --release --example dump_ext -- <SCRIPT.SRC> <out.txt>
++
++use std::collections::BTreeMap;
++use std::env;
++use std::fs;
++
++use pal_script::disasm::{disassemble_script, Argument, DisassembleOptions, Instruction};
++use pal_script::ScriptImage;
++
++fn arg_str(a: &Argument) -> String {
++    match a {
++        Argument::Operand(o) => match o.kind {
++            pal_script::operand::OperandKind::Immediate => format!("{}", o.raw as i32),
++            pal_script::operand::OperandKind::VariableSlot => format!("var{}_{}", o.bank, o.lo),
++            pal_script::operand::OperandKind::TempMemoryViaVar => {
++                format!("tmp{}[var{}]", o.bank, o.lo)
++            }
++            pal_script::operand::OperandKind::ArgumentStack => format!("argstack{}", o.lo),
++            other => format!("{other:?}#{}", o.raw),
++        },
++        Argument::Point { id, .. } => format!("point#{id}"),
++        Argument::PointOperand { operand, .. } => {
++            format!("{}p", arg_str(&Argument::Operand(*operand)))
++        }
++        Argument::RawSlot { slot, raw } => format!("slot{slot}={raw:#x}"),
++        Argument::ExtCall { category, index, name, .. } => {
++            format!("EXT {category}:{index} {name:?}")
++        }
++        Argument::DestinationSlot { slot, .. } => format!("dst{slot}"),
++    }
++}
++
++fn insn_str(i: &Instruction) -> String {
++    match i {
++        Instruction::DataWord { pc, word, .. } => format!("{pc:06X} DATA {word:08X}"),
++        Instruction::Primary { pc, opcode, meta, args, .. } => {
++            let name = meta.map(|m| m.name).unwrap_or("?");
++            let a: Vec<String> = args.iter().map(arg_str).collect();
++            format!("{pc:06X} {opcode:02X} {name} {}", a.join(", "))
++        }
++    }
++}
++
++fn ext_of(i: &Instruction) -> Option<(u16, u16)> {
++    match i {
++        Instruction::Primary { args, .. } => args.iter().find_map(|a| match a {
++            Argument::ExtCall { category, index, .. } => Some((*category, *index)),
++            _ => None,
++        }),
++        _ => None,
++    }
++}
++
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    let args: Vec<String> = env::args().collect();
++    let path = args.get(1).expect("script path");
++    let out_path = args
++        .get(2)
++        .cloned()
++        .unwrap_or_else(|| "ext_sites.txt".into());
++    let bytes = fs::read(path)?;
++    let script = ScriptImage::parse(&bytes)?;
++    let insns = disassemble_script(&script, DisassembleOptions::new(0))?;
++    println!("decoded {} instructions", insns.len());
++
++    let mut counts: BTreeMap<(u16, u16), usize> = BTreeMap::new();
++    let mut sites: BTreeMap<(u16, u16), Vec<usize>> = BTreeMap::new();
++    for (idx, insn) in insns.iter().enumerate() {
++        if let Some(key) = ext_of(insn) {
++            *counts.entry(key).or_default() += 1;
++            sites.entry(key).or_default().push(idx);
++        }
++    }
++
++    let mut out = String::new();
++    out.push_str("=== extcall histogram ===\n");
++    let mut hist: Vec<_> = counts.iter().collect();
++    hist.sort_by_key(|((c, i), _)| (*c, *i));
++    for ((cat, idx), c) in &hist {
++        out.push_str(&format!("{cat}:{idx}  x{c}\n"));
++    }
++
++    // Collect pending pushes for argument guessing.
++    let mut pending: Vec<usize> = Vec::new();
++    let mut pending_at: Vec<Vec<usize>> = vec![Vec::new(); insns.len()];
++    for (idx, insn) in insns.iter().enumerate() {
++        let is_push = matches!(insn, Instruction::Primary { opcode: 31, .. });
++        let is_ext = ext_of(insn).is_some();
++        if is_push {
++            pending.push(idx);
++        } else if is_ext {
++            pending_at[idx] = pending.clone();
++            pending.clear();
++        } else if let Instruction::Primary { opcode, .. } = insn {
++            if matches!(opcode, 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21 | 22) {
++                pending.clear();
++            }
++        }
++    }
++
++    let interesting: [(u16, u16); 12] = [
++        (18, 0x32),
++        (18, 0x3B),
++        (18, 0x3C),
++        (18, 0x40),
++        (18, 0x41),
++        (18, 0x4F),
++        (18, 0x59),
++        (18, 0x5B),
++        (2, 0x2F),
++        (14, 0x18),
++        (11, 0x00),
++        (11, 0x01),
++    ];
++    out.push_str("\n=== interesting sites ===\n");
++    for key in interesting {
++        out.push_str(&format!("\n########## ext {key:?} ##########\n"));
++        let Some(list) = sites.get(&key) else {
++            out.push_str("  (none)\n");
++            continue;
++        };
++        for &at in list {
++            out.push_str(&format!("\n--- @insn {at} ---\n"));
++            out.push_str("  args:\n");
++            for &p in &pending_at[at] {
++                out.push_str(&format!("    {}\n", insn_str(&insns[p])));
++            }
++            if pending_at[at].is_empty() {
++                out.push_str("    (none)\n");
++            }
++            let first = pending_at[at].first().copied().unwrap_or(at);
++            let lo = first.saturating_sub(8);
++            let hi = (at + 5).min(insns.len());
++            out.push_str("  context:\n");
++            for j in lo..hi {
++                let mark = if j == at { ">>" } else { "  " };
++                out.push_str(&format!("  {mark}{}\n", insn_str(&insns[j])));
++            }
++        }
++    }
++
++    fs::write(&out_path, out)?;
++    println!("wrote {out_path}");
++    Ok(())
++}
+diff --git a/crates/pal-script/examples/dump_region.rs b/crates/pal-script/examples/dump_region.rs
+new file mode 100644
+index 0000000..543f818
+--- /dev/null
++++ b/crates/pal-script/examples/dump_region.rs
+@@ -0,0 +1,159 @@
++//! Dump an Sv20 script region with TEXT.DAT string annotations.
++//!
++//! Usage: dump_region <SCRIPT.SRC> <TEXT.DAT> <start_pc> <end_pc> [out.txt]
++
++use std::collections::HashMap;
++use std::env;
++use std::fs;
++
++use pal_script::disasm::{disassemble_script, Argument, DisassembleOptions, Instruction};
++use pal_script::ScriptImage;
++
++struct TextDat {
++    data: Vec<u8>,
++    /// byte offset -> decoded (cp932-mapped to utf8 best effort)
++    cache: HashMap<u32, String>,
++}
++
++impl TextDat {
++    fn new(path: &str) -> Self {
++        Self { data: fs::read(path).unwrap_or_default(), cache: HashMap::new() }
++    }
++    fn at(&mut self, off: u32) -> Option<String> {
++        if let Some(v) = self.cache.get(&off) {
++            return Some(v.clone());
++        }
++        let start = off as usize;
++        if start + 8 > self.data.len() {
++            return None;
++        }
++        let end = self.data[start..].iter().position(|&b| b == 0)?;
++        if end < 2 || end > 400 {
++            return None;
++        }
++        // record: u32 record id + NUL terminated payload
++        let id = u32::from_le_bytes(self.data[start..start + 4].try_into().ok()?);
++        if id > 0x100000 {
++            return None;
++        }
++        if !self.data[start + 4..start + 4 + end].iter().any(|b| *b >= 0x20) {
++            return None;
++        }
++        let s = format!("T{off}");
++        self.cache.insert(off, s.clone());
++        Some(s)
++    }
++}
++
++fn decode_cp932(raw: &[u8]) -> String {
++    // Minimal Shift-JIS decoder: ASCII passthrough, two-byte SJIS -> replacement
++    let mut out = String::new();
++    let mut i = 0;
++    while i < raw.len() {
++        let b = raw[i];
++        if b < 0x80 {
++            out.push(b as char);
++            i += 1;
++        } else if (0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b) {
++            if i + 1 < raw.len() {
++                let b2 = raw[i + 1];
++                let cp = ((b as u32) << 8) | b2 as u32;
++                out.push(sjis_to_char(cp).unwrap_or('\u{FFFD}'));
++                i += 2;
++            } else {
++                out.push('\u{FFFD}');
++                i += 1;
++            }
++        } else {
++            i += 1;
++        }
++    }
++    out
++}
++
++fn sjis_to_char(cp: u32) -> Option<char> {
++    // Shift-JIS -> JIS X 0208 -> unicode via a compact table is overkill here;
++    // use the platform decoder when available.
++    let bytes: [u8; 2] = [(cp >> 8) as u8, (cp & 0xFF) as u8];
++    static mut TABLE: Option<HashMap<u32, char>> = None;
++    unsafe {
++        let table = TABLE.get_or_insert_with(build_sjis_table);
++        table.get(&cp).copied().or_else(|| {
++            let _ = bytes;
++            None
++        })
++    }
++}
++
++fn build_sjis_table() -> HashMap<u32, char> {
++    // Build SJIS->Unicode using Python-free approach: only common ranges needed.
++    let mut map = HashMap::new();
++    // We rely on the fact that the game text was already converted: the tunnel
++    // restore happens in the engine. Here we only need readable ASCII fragments.
++    map.insert(0u32, ' ');
++    map
++}
++
++fn insn_str(i: &Instruction, td: &mut TextDat) -> String {
++    match i {
++        Instruction::DataWord { pc, word, .. } => format!("{pc:06X} DATA {word:08X}"),
++        Instruction::Primary { pc, opcode, meta, args, .. } => {
++            let name = meta.map(|m| m.name).unwrap_or("?");
++            let a: Vec<String> = args.iter().map(|a| arg_str(a, td)).collect();
++            format!("{pc:06X} {opcode:02X} {name} {}", a.join(", "))
++        }
++    }
++}
++
++fn arg_str(a: &Argument, td: &mut TextDat) -> String {
++    match a {
++        Argument::Operand(o) => {
++            let base = match o.kind {
++                pal_script::operand::OperandKind::Immediate => format!("{}", o.raw as i32),
++                pal_script::operand::OperandKind::VariableSlot => format!("var{}_{}", o.bank, o.lo),
++                pal_script::operand::OperandKind::TempMemoryViaVar => {
++                    format!("tmp{}[var{}]", o.bank, o.lo)
++                }
++                pal_script::operand::OperandKind::ArgumentStack => format!("argstack{}", o.lo),
++                other => format!("{other:?}#{}", o.raw),
++            };
++            if matches!(o.kind, pal_script::operand::OperandKind::Immediate) {
++                if let Some(s) = td.at(o.raw) {
++                    return format!("{base} \"{s}\"");
++                }
++            }
++            base
++        }
++        Argument::Point { id, .. } => format!("point#{id}"),
++        Argument::PointOperand { operand, .. } => arg_str(&Argument::Operand(*operand), td),
++        Argument::RawSlot { slot, raw } => format!("slot{slot}={raw:#x}"),
++        Argument::ExtCall { category, index, name, .. } => {
++            format!("EXT {category}:{index} {name:?}")
++        }
++        Argument::DestinationSlot { slot, .. } => format!("dst{slot}"),
++    }
++}
++
++fn main() {
++    let args: Vec<String> = env::args().collect();
++    let script_path = &args[1];
++    let text_path = &args[2];
++    let start: u32 = args[3].parse().expect("start pc");
++    let end: u32 = args[4].parse().expect("end pc");
++    let bytes = fs::read(script_path).expect("script");
++    let script = ScriptImage::parse(&bytes).expect("parse");
++    let insns = disassemble_script(&script, DisassembleOptions::new(0)).expect("disasm");
++    let mut td = TextDat::new(text_path);
++    let mut shown = 0;
++    for insn in &insns {
++        let pc = match insn {
++            Instruction::Primary { pc, .. } => *pc,
++            Instruction::DataWord { pc, .. } => *pc,
++        };
++        if pc >= start && pc < end {
++            println!("{}", insn_str(insn, &mut td));
++            shown += 1;
++        }
++    }
++    eprintln!("shown {shown} instructions");
++}
+diff --git a/crates/pal-vm/src/wasm_entry.rs b/crates/pal-vm/src/wasm_entry.rs
+index fa67ecb..8a916e0 100644
+--- a/crates/pal-vm/src/wasm_entry.rs
++++ b/crates/pal-vm/src/wasm_entry.rs
+@@ -26,9 +26,48 @@ pub fn start_sena_from_directory(
+     nls: String,
+ ) -> Result<(), JsValue> {
+     console_error_panic_hook::set_once();
++    install_console_logger();
+     WasmPlayer::start(canvas_id, parse_nls(&nls)?)
+ }
+ 
++/// Route the engine's `log` records to the browser console.
++fn install_console_logger() {
++    static LOGGER: ConsoleLogger = ConsoleLogger;
++    let _ = log::set_logger(&LOGGER);
++    log::set_max_level(log::LevelFilter::Debug);
++}
++
++struct ConsoleLogger;
++
++impl log::Log for ConsoleLogger {
++    fn enabled(&self, _: &log::Metadata) -> bool {
++        true
++    }
++
++    fn log(&self, record: &log::Record) {
++        let line = format!("[{}] {}: {}", record.level(), record.target(), record.args());
++        web_sys::console::log_1(&JsValue::from_str(&line));
++    }
++
++    fn flush(&self) {}
++}
++
++/// Directory listing provided by the JavaScript host.
++pub fn list_dir(path: &str) -> Vec<String> {
++    let entries = js_sena_list_dir(path);
++    entries
++        .iter()
++        .filter_map(|value| value.as_string())
++        .collect()
++}
++
++/// `?trace=script` enables the engine's verbose script/button tracing.
++fn trace_requested(kind: &str) -> bool {
++    web_sys::window()
++        .and_then(|window| window.location().search().ok())
++        .is_some_and(|search| search.to_ascii_lowercase().contains(kind))
++}
++
+ #[wasm_bindgen]
+ pub fn sena_wasm_start(canvas_id: &str) -> Result<(), JsValue> {
+     start_sena_from_directory(canvas_id.to_owned(), String::new(), String::from("sjis"))
+@@ -63,6 +102,9 @@ extern "C" {
+ 
+     #[wasm_bindgen(js_name = senaKnownFileCount)]
+     fn js_sena_known_file_count() -> u32;
++
++    #[wasm_bindgen(js_name = senaListDir)]
++    fn js_sena_list_dir(path: &str) -> js_sys::Array;
+ }
+ 
+ struct WasmPlayer {
+@@ -93,11 +135,19 @@ impl WasmPlayer {
+             .dyn_into::<CanvasRenderingContext2d>()
+             .map_err(|_| JsValue::from_str("canvas context is not 2D"))?;
+ 
+-        let mut engine = build_engine(&SenaConfig {
+-            game_root: Some(PathBuf::from(".")),
+-            nls,
+-            audio: AudioConfig::default(),
+-            ..SenaConfig::default()
++        let mut engine = build_engine(&{
++            let mut config = SenaConfig {
++                game_root: Some(PathBuf::from(".")),
++                nls,
++                audio: AudioConfig::default(),
++                ..SenaConfig::default()
++            };
++            if trace_requested("script") {
++                config.trace_script = true;
++                config.trace_buttons = true;
++                config.trace_text = true;
++            }
++            config
+         })
+         .map_err(|e| JsValue::from_str(&format!("create engine: {e:#}")))?;
+ 
+@@ -141,10 +191,17 @@ impl WasmPlayer {
+         )?;
+         self.context.put_image_data(&data, 0.0, 0.0)?;
+         self.engine.input_begin_frame();
+-        Ok(matches!(
++        let terminal = matches!(
+             frame.runtime_status,
+             RuntimeStatus::Halted { .. } | RuntimeStatus::Faulted { .. }
+-        ))
++        );
++        if terminal {
++            web_sys::console::warn_1(&JsValue::from_str(&format!(
++                "sena runtime stopped: {:?}",
++                frame.runtime_status
++            )));
++        }
++        Ok(terminal)
+     }
+ 
+     fn pointer_position(&self, event: &MouseEvent) -> (f64, f64) {
+diff --git a/crates/pal-vm/tests/operand_fixture.rs b/crates/pal-vm/tests/operand_fixture.rs
+index 8f2bac1..58a0801 100644
+--- a/crates/pal-vm/tests/operand_fixture.rs
++++ b/crates/pal-vm/tests/operand_fixture.rs
+@@ -95,6 +95,10 @@ fn assets_with_script(entry_pc: u32, script_body: Vec<u8>) -> CoreAssets {
+         extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+         script_check_value: 0,
+         script_entry_pc: entry_pc,
+         point_table: PointTable::parse(&[]).expect("empty Point.dat should parse"),
+diff --git a/crates/pal-vm/tests/runtime_fixture.rs b/crates/pal-vm/tests/runtime_fixture.rs
+index 3f75241..68b00cf 100644
+--- a/crates/pal-vm/tests/runtime_fixture.rs
++++ b/crates/pal-vm/tests/runtime_fixture.rs
+@@ -50,8 +50,12 @@ fn runtime_executes_basic_variable_arithmetic() {
+         text_dat_multilingual: false,
+         file_dat_layout: FileDatLayout::default(),
+         extended_softpal: false,
+-            native_build: Default::default(),
+-            registered_softpal: false,
++        native_build: Default::default(),
++        registered_softpal: false,
++        text_tunnel: false,
++        uif_substitution: None,
++        text_id_offsets: Default::default(),
++        text_dat_utf8: false,
+         script_check_value: 0,
+         script_entry_pc: 12,
+         point_table: PointTable::parse(&[]).expect("empty Point.dat should parse"),
+@@ -97,8 +101,12 @@ fn window_extcalls_reach_host_queue_and_keep_script_mode_cache() {
+         text_dat_multilingual: false,
+         file_dat_layout: FileDatLayout::default(),
+         extended_softpal: false,
+-            native_build: Default::default(),
+-            registered_softpal: false,
++        native_build: Default::default(),
++        registered_softpal: false,
++        text_id_offsets: Default::default(),
++        text_dat_utf8: false,
++        text_tunnel: false,
++        uif_substitution: None,
+         script_check_value: 0,
+         script_entry_pc: 12,
+         point_table: PointTable::parse(&[]).unwrap(),
+diff --git a/crates/pal-vm/tests/save_semantics_fixture.rs b/crates/pal-vm/tests/save_semantics_fixture.rs
+index 137dde1..dcfc2f8 100644
+--- a/crates/pal-vm/tests/save_semantics_fixture.rs
++++ b/crates/pal-vm/tests/save_semantics_fixture.rs
+@@ -73,6 +73,10 @@ fn assets(mut script: Vec<u8>) -> CoreAssets {
+         extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+         script_check_value: 0,
+         script_entry_pc: 12,
+         point_table: PointTable::parse(&[]).unwrap(),

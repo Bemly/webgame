@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""把游戏目录打成纯静态分发包：game.spk（zstd 逐条目）+ game.json（清单）。
+
+容器格式 SPK1：game.spk 是各条目压缩帧首尾相接，索引在 game.json 里，
+用 (offset, clen, raw, method) 定位；重复内容（字体别名）共享同一段字节。
+
+压缩约束（实测 Zen/Firefox 的 DecompressionStream('zstd')）：
+    window <= 8 MiB（wlog<=23）；wlog=24 抛
+    "Frame requires too much memory for decoding"。
+    统一用 `-19 --zstd=wlog=23`（-T 不改变压缩率，仅影响耗时）；已压缩资源（ogg/mp4）压缩率
+    低于 2% 时按原样存储（method=0）。
+
+用法：
+    pack_game.py <游戏目录> <输出目录>
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+EXCLUDE_DIRS = {
+    "DL版期間限定追加特典",
+    "PC用ボイスアクセサリ20種セット",
+    "ショートボイスドラマ「リリィと不思議な家電」",
+    "htmlマニュアル",
+}
+STORE_THRESHOLD = 2.0
+FONT_ALIASES = ["fonts/game-ui.ttf", "fonts/game.ttf", "fonts/game-jp.ttf"]
+
+
+def collect(root: str) -> list[tuple[str, str]]:
+    out = []
+    for base, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(("_", ".")) and d not in EXCLUDE_DIRS)
+        for name in sorted(names):
+            if name.startswith("."):
+                continue
+            full = os.path.join(base, name)
+            if os.path.isfile(full):
+                out.append((os.path.relpath(full, root).replace(os.sep, "/"), full))
+    return out
+
+
+def sha1_file(path: str) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def used_codepoints(root: str) -> set[int]:
+    """汉化文本实际用到的码位。
+
+    这些是「SJIS 解码后的码位」，补丁字体正是按它们做私用映射的，
+    所以只能拿它们去切字体——按正确汉字去切会切出错误的字形。
+    """
+    points: set[int] = set()
+    for lo, hi in ((0x20, 0x7E), (0x3000, 0x303F), (0xFF01, 0xFF5E),
+                   (0x2010, 0x201F), (0x2026, 0x2026), (0x00A0, 0x00FF)):
+        points.update(range(lo, hi + 1))
+
+    text_dat = os.path.join(root, "data", "TEXT.DAT")
+    if os.path.isfile(text_dat):
+        blob = open(text_dat, "rb").read()
+        # 明文表以 "$TEXT_LIST__3" + 16B 头开始；加密表（$ 开头但非明文）
+        # 这里不猜解，交给调用方回退整份字体。
+        if blob[:16].find(b"TEXT_LIST") < 0:
+            return points
+        position = 0x10
+        while position + 4 <= len(blob):
+            end = blob.find(b"\0", position + 4)
+            if end < 0:
+                break
+            points.update(ord(c) for c in blob[position + 4:end].decode("shift_jis", "replace"))
+            position = end + 1
+
+    script = os.path.join(root, "data", "SCRIPT.SRC")
+    if os.path.isfile(script):
+        raw = open(script, "rb").read()
+        if raw[:1] == b"$":
+            raw = raw[0x10:]
+        points.update(ord(c) for c in raw.decode("shift_jis", "replace"))
+    return points
+
+
+def subset_font(font_path: str, root: str, workdir: str) -> str:
+    """按实际码位切字体；缺 fonttools 时直接报错，不静默发整份 4.4MB。"""
+    points = used_codepoints(root)
+    uni_path = os.path.join(workdir, "font-codepoints.txt")
+    with open(uni_path, "w", encoding="utf-8") as fh:
+        fh.write(",".join(f"U+{code:04X}" for code in sorted(points)))
+    dst = os.path.join(workdir, "game-font-subset.ttf")
+    subprocess.run(
+        ["pyftsubset", font_path, f"--unicodes-file={uni_path}", f"--output-file={dst}",
+         "--drop-tables+=DSIG", "--recalc-bounds", "--no-hinting"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    print(f"[pack] 字体子集：{len(points)} 码位  {os.path.getsize(font_path):,} "
+          f"-> {os.path.getsize(dst):,} 字节", flush=True)
+    return dst
+
+
+def compress(path: str) -> tuple[bytes, int, int]:
+    """返回 (写入 spk 的字节, 原始大小, method)。"""
+    raw = os.path.getsize(path)
+    fd, tmp = tempfile.mkstemp(suffix=".zst")
+    os.close(fd)
+    try:
+        subprocess.run(
+            ["zstd", "-q", "-f", "-19", "--zstd=wlog=23", "--no-progress",
+             path, "-o", tmp],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        with open(tmp, "rb") as fh:
+            blob = fh.read()
+    finally:
+        os.unlink(tmp)
+    if raw == 0 or 100.0 * (1 - len(blob) / raw) < STORE_THRESHOLD:
+        with open(path, "rb") as fh:
+            return fh.read(), raw, 0
+    return blob, raw, 1
+
+
+def find_pal_dll(root: str, explicit: str | None) -> str | None:
+    """Pal.dll 是游戏自带文件，不进仓库：参数优先，其次从游戏目录里找。"""
+    if explicit:
+        return os.path.abspath(explicit)
+    for rel in ("_windows_only/dll/Pal.dll", "dll/Pal.dll", "_windows_only/dll/pal.dll"):
+        candidate = os.path.join(root, *rel.split("/"))
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
+def main() -> None:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = [a for a in sys.argv[1:] if a.startswith("--")]
+    pal_flag = next((f.split("=", 1)[1] for f in flags if f.startswith("--pal-dll=")), None)
+
+    root = os.path.abspath(args[0])
+    outdir = os.path.abspath(args[1]) if len(args) > 1 else os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "frontend", "static")
+    )
+    os.makedirs(outdir, exist_ok=True)
+    workdir = tempfile.mkdtemp(prefix="sena-pack-")
+    pal_dll = find_pal_dll(root, pal_flag)
+
+    files = collect(root)
+    present = {n.lower() for n, _ in files}
+    if "dll/pal.dll" not in present:
+        if pal_dll:
+            files.append(("dll/pal.dll", pal_dll))
+        else:
+            print("[pack] 警告：没找到 Pal.dll（游戏自带文件，仓库不提供）——", flush=True)
+            print("[pack]       registered SoftPAL 扩展会降级为 Skip，用 --pal-dll 指定路径。", flush=True)
+    # 汉化版文本是「SJIS 解码 + 补丁字体私用映射」：必须用游戏自带的 alyce，
+    # 换成标准中文字体会把私用码位直接画成本字（繁体怪字）。
+    # 字体按实际用到的码位切子集：4.4MB -> 约 0.44MB，映射关系原样保留。
+    patch_font = next(
+        (p for n, p in files
+         if os.path.basename(n).lower() in ("alyce20241129.ttf", "alyce.ttf")),
+        None,
+    )
+    if patch_font:
+        web_font = subset_font(patch_font, root, workdir)
+        files = [(n, web_font if os.path.abspath(p) == os.path.abspath(patch_font) else p)
+                 for n, p in files]
+    else:
+        web_font = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), "..", "frontend", "fonts", "game-jp.ttf",
+        ))
+    if os.path.isfile(web_font):
+        for alias in FONT_ALIASES:
+            if alias.lower() not in present:
+                files.append((alias, web_font))
+    else:
+        print(f"[pack] 警告：缺少字体 {web_font}", flush=True)
+
+    print(f"[pack] {len(files)} 个条目，开始压缩…", flush=True)
+    digests = {name: sha1_file(path) for name, path in files}
+    unique = {}
+    for name, path in files:
+        unique.setdefault(digests[name], path)
+
+    packed: dict[str, tuple[bytes, int, int]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(compress, path): digest for digest, path in unique.items()}
+        done = 0
+        for fut in futures:
+            digest = futures[fut]
+            blob, raw, method = fut.result()
+            packed[digest] = (blob, raw, method)
+            done += 1
+            print(f"[pack] {done}/{len(unique)} {raw:>10} -> {len(blob):>10} "
+                  f"{100*(1-len(blob)/max(raw,1)):5.1f}%  m={method}", flush=True)
+
+    # 两个偏移必须分开：
+    #   o = 在 game.spk 里的压缩帧位置（Range 下载用）
+    #   r = 解压落盘后在大文件里的位置（引擎读取用）
+    spk_path = os.path.join(outdir, "game.spk")
+    offsets: dict[str, int] = {}
+    raw_offsets: dict[str, int] = {}
+    cursor = 0
+    raw_cursor = 0
+    with open(spk_path, "wb") as spk:
+        for digest, (blob, raw, _method) in packed.items():
+            offsets[digest] = cursor
+            raw_offsets[digest] = raw_cursor
+            spk.write(blob)
+            cursor += len(blob)
+            raw_cursor += raw
+
+    entries = [{
+        "p": name,
+        "n": packed[digests[name]][1],
+        "o": offsets[digests[name]],
+        "r": raw_offsets[digests[name]],
+        "c": len(packed[digests[name]][0]),
+        "m": packed[digests[name]][2],
+    } for name, _path in files]
+    entries.sort(key=lambda e: e["p"].lower())
+
+    total_raw = sum(v[1] for v in packed.values())
+    version = hashlib.sha1(
+        "|".join(f'{e["p"]}:{e["n"]}' for e in entries).encode()
+    ).hexdigest()[:16]
+    manifest = {
+        "format": "spk1",
+        "version": version,
+        "title": os.path.basename(root.rstrip(os.sep)),
+        "raw": total_raw,
+        "packed": cursor,
+        "entries": entries,
+    }
+    with open(os.path.join(outdir, "game.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, separators=(",", ":"))
+
+    print(f"\n[pack] 条目 {len(entries)}，唯一数据 {len(packed)} 份")
+    print(f"[pack] 原始 {total_raw/1048576:.2f} MB -> 打包 {cursor/1048576:.2f} MB"
+          f"（省 {100*(1-cursor/total_raw):.2f}%）")
+    print(f"[pack] version={version}")
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,1 +1,16 @@
 .DS_Store
+__pycache__/
+*.pyc
+
+# softpal 构建产物（submodule 内部的 target/ 父仓库无感知，这里只管能看到的路径）
+/softpal/frontend/pkg/
+/softpal/frontend/static/
+
+# softpal 资源（运行时由本地生成）
+/softpal/**/*.pac
+/softpal/**/*.pac.pre-*
+/softpal/**/*.mpg
+/softpal/**/*.mp4
+/softpal/**/*.ogg
+/softpal/**/*.dat
+/softpal/samples/

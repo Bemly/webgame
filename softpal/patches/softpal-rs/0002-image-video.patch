@@ -1,0 +1,1428 @@
+diff --git a/crates/pal-vm/src/alloc_guard.rs b/crates/pal-vm/src/alloc_guard.rs
+new file mode 100644
+index 0000000..b7b8f0f
+--- /dev/null
++++ b/crates/pal-vm/src/alloc_guard.rs
+@@ -0,0 +1,55 @@
++//! Allocation guard.
++//!
++//! The wasm build failed with `capacity overflow` deep inside the prologue: a
++//! single request larger than `isize::MAX` (2 GiB on wasm32, 8 EiB on x86_64).
++//! Native builds happily reserve such a range, so the same defect is invisible
++//! there and cannot be reproduced with a debugger.
++//!
++//! Installing one global allocator for both targets turns the wasm-only abort
++//! into a native panic carrying a real backtrace: anything at or above
++//! `HUGE_ALLOCATION` is refused before the request reaches the OS.
++
++use std::alloc::{GlobalAlloc, Layout, System};
++
++/// Single requests at or above this size are treated as a defect.
++///
++/// Well under `isize::MAX` so the guard trips on native too, and far above any
++/// legitimate surface (a 4096x4096 RGBA frame is 64 MiB).
++const HUGE_ALLOCATION: usize = 1 << 30;
++
++/// Requests at or above this size are logged even when they are legitimate.
++const NOTABLE_ALLOCATION: usize = 64 << 20;
++
++pub struct GuardedAllocator;
++
++unsafe impl GlobalAlloc for GuardedAllocator {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        check(layout.size());
++        System.alloc(layout)
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        check(layout.size());
++        System.alloc_zeroed(layout)
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        System.dealloc(ptr, layout)
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        check(new_size);
++        System.realloc(ptr, layout, new_size)
++    }
++}
++
++fn check(size: usize) {
++    if size >= HUGE_ALLOCATION {
++        // `panic!` here formats and captures a backtrace, which allocates, but
++        // only small blocks, so this does not recurse into the guard.
++        panic!("huge allocation requested: {size} bytes ({:.1} GiB)", size as f64 / (1u64 << 30) as f64);
++    }
++    if size >= NOTABLE_ALLOCATION {
++        log::warn!("[alloc] large block requested: {size} bytes");
++    }
++}
+diff --git a/crates/pal-vm/src/avfd_export.rs b/crates/pal-vm/src/avfd_export.rs
+new file mode 100644
+index 0000000..7efa0a2
+--- /dev/null
++++ b/crates/pal-vm/src/avfd_export.rs
+@@ -0,0 +1,300 @@
++//! 导出立绘差分链为「AVFD 化」所需的素材：
++//! - base 的解码 RGBA（供 AVIF 编码）
++//! - 每个 PGD3 差分的「alpha 覆盖层」RGBA：
++//!   RGB = 差分还原后的新图像素，A = 相对 base 变化的掩码（0/255）
++//!
++//! 输出：`<work>/raw/<pac>__<name>.raw`（RAW1 + w + h + rgba）
++//! 清单 `<work>/index.tsv`：kind \t pac \t name \t base \t w \t h \t mask_ratio \t raw_size \t entry_size
++//!
++//! `--only <前缀>` 只导出 base 名匹配的链（实测用）。
++
++use std::collections::BTreeMap;
++use std::fs;
++use std::io::Write as _;
++use std::path::PathBuf;
++
++use anyhow::Result;
++use clap::Parser;
++
++#[derive(Parser, Debug)]
++struct Cli {
++    root: PathBuf,
++    #[arg(long, default_value = "_avfd_work")]
++    work: String,
++    /// 只导出 base 名（小写）以该前缀开头的链
++    #[arg(long)]
++    only: Option<String>,
++    /// 跳过差分数少于该值的链（链太小不值得整链替换）
++    #[arg(long, default_value_t = 1)]
++    min_diffs: usize,
++}
++
++const ORDER: &[&str] = &[
++    "csv", "movie", "bgm", "mask", "em", "sd", "ev", "etc", "bk", "se",
++    "system", "face", "voice", "st", "patch", "test", "face1", "st1",
++];
++
++fn main() -> Result<()> {
++    let cli = Cli::parse();
++    let work_dir = cli.root.join(&cli.work);
++    let raw_dir = work_dir.join("raw");
++    fs::create_dir_all(&raw_dir)?;
++
++    // 1. 全局条目索引（按 archive.dat 查找顺序）
++    #[derive(Clone)]
++    struct Entry {
++        pac: String,
++        offset: u32,
++        size: u32,
++    }
++    let mut index: BTreeMap<String, Entry> = BTreeMap::new();
++    let mut pac_files: Vec<PathBuf> = Vec::new();
++    for entry in fs::read_dir(&cli.root)? {
++        let entry = entry?;
++        let path = entry.path();
++        let name = entry.file_name().to_string_lossy().to_string();
++        if name.to_ascii_lowercase().ends_with(".pac") {
++            pac_files.push(path);
++        }
++    }
++    pac_files.sort_by_key(|p| {
++        let base = p.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
++        ORDER.iter().position(|o| *o == base).unwrap_or(ORDER.len())
++    });
++    for pac_path in &pac_files {
++        let bytes = fs::read(pac_path)?;
++        if bytes.get(0..4) != Some(b"PAC ") {
++            continue;
++        }
++        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
++        let pac_stem = pac_path.file_stem().unwrap().to_string_lossy().to_string();
++        for i in 0..count {
++            let off = 0x804 + 40 * i;
++            let name = bytes[off..off + 32]
++                .split(|&b| b == 0)
++                .next()
++                .map(|b| String::from_utf8_lossy(b).into_owned())
++                .unwrap_or_default();
++            let size = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
++            let data_off = u32::from_le_bytes(bytes[off + 36..off + 40].try_into().unwrap());
++            index.entry(name.to_ascii_lowercase()).or_insert(Entry {
++                pac: pac_stem.clone(),
++                offset: data_off,
++                size,
++            });
++        }
++    }
++    println!("index: {} entries", index.len());
++
++    let mut cached_pac: Option<String> = None;
++    let mut cached_bytes: Vec<u8> = Vec::new();
++
++    // 2. 收集所有差分：diff_name -> (base_name, patch 几何, entry_size)
++    struct DiffInfo {
++        base: String,
++        ox: i32,
++        oy: i32,
++        pw: usize,
++        ph: usize,
++        entry_size: u32,
++        blob: Vec<u8>,
++    }
++    let mut diffs: BTreeMap<String, DiffInfo> = BTreeMap::new();
++    let mut bases: BTreeMap<String, u32> = BTreeMap::new(); // name -> entry_size
++    for (name_l, e) in &index {
++        let blob = {
++            if cached_pac.as_deref() != Some(e.pac.as_str()) {
++                cached_bytes = fs::read(cli.root.join(format!("{}.pac", e.pac)))?;
++                cached_pac = Some(e.pac.clone());
++            }
++            let s = e.offset as usize;
++            let l = e.size as usize;
++            match cached_bytes.get(s..s + l) {
++                Some(b) => b.to_vec(),
++                None => continue,
++            }
++        };
++        if blob.get(0..4) == Some(b"PGD3") && blob.len() >= 0x38 {
++            let name_bytes = blob.get(0x0E..0x30).unwrap_or(&[]);
++            let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
++            if end == 0 {
++                continue;
++            }
++            let base_name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
++            let ox = i16::from_le_bytes(blob[0x04..0x06].try_into().unwrap()) as i32;
++            let oy = i16::from_le_bytes(blob[0x06..0x08].try_into().unwrap()) as i32;
++            let pw = u16::from_le_bytes(blob[0x08..0x0A].try_into().unwrap()) as usize;
++            let ph = u16::from_le_bytes(blob[0x0A..0x0C].try_into().unwrap()) as usize;
++            diffs.insert(
++                name_l.clone(),
++                DiffInfo {
++                    base: base_name.to_ascii_lowercase(),
++                    ox,
++                    oy,
++                    pw,
++                    ph,
++                    entry_size: e.size,
++                    blob,
++                },
++            );
++        } else if blob.get(0..3) == Some(b"GE ")
++            || blob.get(0..3) == Some(&[0xff, 0xd8, 0xff])
++            || blob.starts_with(b"\x89PNG")
++        {
++            bases.insert(name_l.clone(), e.size);
++        }
++    }
++    // base -> 它的差分列表
++    let mut chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
++    for (dn, di) in &diffs {
++        chains.entry(di.base.clone()).or_default().push(dn.clone());
++    }
++    println!("bases: {}, diffs: {}, chains: {}", bases.len(), diffs.len(), chains.len());
++
++    let mut read_entry = |key: &str| -> Option<Vec<u8>> {
++        let e = index.get(key)?;
++        let (pac, offset, size) = (e.pac.clone(), e.offset, e.size);
++        if cached_pac.as_deref() != Some(pac.as_str()) {
++            cached_bytes = fs::read(cli.root.join(format!("{}.pac", pac))).ok()?;
++            cached_pac = Some(pac);
++        }
++        let s = offset as usize;
++        let l = size as usize;
++        cached_bytes.get(s..s + l).map(<[u8]>::to_vec)
++    };
++
++    let tsv_file = fs::File::create(work_dir.join("index.tsv"))?;
++    let mut tsv = std::io::BufWriter::new(tsv_file);
++    writeln!(tsv, "kind\tpac\tname\tbase\tpatch\tw\th\tmask_ratio\traw_size\tentry_size")?;
++
++    let mut raw_name_of = |name: &str| -> String {
++        let e = &index[name];
++        format!("{}__{}.raw", e.pac, name)
++    };
++
++    let mut processed = 0usize;
++    for (base_name, diff_names) in &chains {
++        if let Some(prefix) = &cli.only {
++            if !base_name.starts_with(prefix) {
++                continue;
++            }
++        }
++        if diff_names.len() < cli.min_diffs {
++            continue;
++        }
++        if !bases.contains_key(base_name) {
++            continue; // base 也是 PGD3（嵌套链）：暂不处理
++        }
++        let base_blob = match read_entry(base_name) {
++            Some(b) => b,
++            None => continue,
++        };
++        let mut resolver_ok = |res: &str| -> Result<Vec<u8>> {
++            read_entry(&res.to_ascii_lowercase())
++                .ok_or_else(|| anyhow::anyhow!("resolver miss {res}"))
++        };
++        let base_img = match pal_vm::image::decode_image_with_resolver(&base_blob, &mut |r| resolver_ok(r)) {
++            Ok(i) => i,
++            Err(err) => {
++                eprintln!("  base decode fail {base_name}: {err}");
++                continue;
++            }
++        };
++        let bw = base_img.width as usize;
++        // base raw
++        let base_raw = raw_name_of(base_name);
++        {
++            let mut f = fs::File::create(raw_dir.join(&base_raw))?;
++            f.write_all(b"RAW1")?;
++            f.write_all(&(base_img.width as u32).to_le_bytes())?;
++            f.write_all(&(base_img.height as u32).to_le_bytes())?;
++            f.write_all(&base_img.rgba)?;
++        }
++        writeln!(
++            tsv, "BASE\t{}\t{}\t\t\t{}\t{}\t{:.4}\t{}\t{}",
++            index[base_name].pac, base_name,
++            base_img.width, base_img.height, 1.0,
++            12 + base_img.rgba.len(), bases[base_name]
++        )?;
++
++        for dn in diff_names {
++            let di = &diffs[dn];
++            let orig = match pal_vm::image::decode_image_with_resolver(&di.blob, &mut |r| resolver_ok(r)) {
++                Ok(i) => i,
++                Err(err) => {
++                    eprintln!("  diff decode fail {dn}: {err}");
++                    continue;
++                }
++            };
++            if orig.width != base_img.width || orig.height != base_img.height {
++                eprintln!("  size mismatch {dn}: {}x{} vs base {}x{}", orig.width, orig.height, base_img.width, base_img.height);
++                continue;
++            }
++            // patch 区域内的掩码（RGB 任何字节变化即算变化；alpha 差异也算）
++            let (ox, oy) = (di.ox.max(0) as usize, di.oy.max(0) as usize);
++            let (pw, ph) = (di.pw.min(bw - ox), di.ph.min(base_img.height as usize - oy));
++            let mut changed = 0usize;
++            let mut total = 0usize;
++            let mut rgba = orig.rgba.clone();
++            for y in 0..ph {
++                let start = ((oy + y) * bw + ox) * 4;
++                let row = &mut rgba[start..start + pw * 4];
++                let brow = &base_img.rgba[start..start + pw * 4];
++                for (px, bx) in row.chunks_exact_mut(4).zip(brow.chunks_exact(4)) {
++                    total += 1;
++                    if px[3] != bx[3] || px[0] != bx[0] || px[1] != bx[1] || px[2] != bx[2] {
++                        changed += 1;
++                        px[3] = 255;
++                    } else {
++                        px[0] = 0;
++                        px[1] = 0;
++                        px[2] = 0;
++                        px[3] = 0;
++                    }
++                }
++            }
++            // patch 区域外强制透明（还原图与 base 在区域外应一致；防御性处理）
++            for y in 0..base_img.height as usize {
++                let in_patch = (oy..oy + ph).contains(&y);
++                let start = y * bw * 4;
++                if !in_patch {
++                    for px in rgba[start..start + bw * 4].chunks_exact_mut(4) {
++                        px[0] = 0; px[1] = 0; px[2] = 0; px[3] = 0;
++                    }
++                } else {
++                    let left = ox * 4;
++                    for px in rgba[start..start + left].chunks_exact_mut(4) {
++                        px[0] = 0; px[1] = 0; px[2] = 0; px[3] = 0;
++                    }
++                    let right = (ox + pw) * 4;
++                    for px in rgba[start + right..start + bw * 4].chunks_exact_mut(4) {
++                        px[0] = 0; px[1] = 0; px[2] = 0; px[3] = 0;
++                    }
++                }
++            }
++            let raw = raw_name_of(dn);
++            {
++                let mut f = fs::File::create(raw_dir.join(&raw))?;
++                f.write_all(b"RAW1")?;
++                f.write_all(&(orig.width as u32).to_le_bytes())?;
++                f.write_all(&(orig.height as u32).to_le_bytes())?;
++                f.write_all(&rgba)?;
++            }
++            let ratio = if total > 0 { changed as f64 / total as f64 } else { 0.0 };
++            writeln!(
++                tsv, "DIFF\t{}\t{}\t{}\t{}x{}@{},{}\t{}\t{}\t{:.4}\t{}\t{}",
++                index[dn].pac, dn, base_name,
++                di.pw, di.ph, di.ox, di.oy,
++                orig.width, orig.height, ratio,
++                12 + rgba.len(), di.entry_size
++            )?;
++        }
++        processed += 1;
++        if processed % 20 == 0 {
++            println!("processed {processed} chains");
++        }
++    }
++    tsv.flush()?;
++    println!("done: {processed} chains -> {}", work_dir.join("index.tsv").display());
++    Ok(())
++}
+diff --git a/crates/pal-vm/src/image.rs b/crates/pal-vm/src/image.rs
+index 958407f..4ec9cd8 100644
+--- a/crates/pal-vm/src/image.rs
++++ b/crates/pal-vm/src/image.rs
+@@ -10,14 +10,45 @@ pub struct DecodedImage {
+ }
+ 
+ pub fn decode_image(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
+-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+-        return png::decode(bytes);
++    // wasm 侧 PNG/JPEG/BMP/AVIF 一律交给浏览器原生解码（createImageBitmap）：
++    // wasm 里不再编这几套 Rust 解码器。未就绪返回 ImagePending，由 extcall 回卷重试。
++    #[cfg(target_arch = "wasm32")]
++    if is_host_decodable(bytes) {
++        return decode_via_host(bytes);
+     }
+-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+-        return jpeg::decode(bytes);
+-    }
+-    if bytes.starts_with(b"BM") {
+-        return bmp::decode(bytes);
++    decode_image_builtin(bytes)
++}
++
++/// 浏览器 createImageBitmap 能直接吃的格式。
++fn is_host_decodable(bytes: &[u8]) -> bool {
++    is_png(bytes) || is_jpeg(bytes) || is_bmp(bytes) || is_avif(bytes)
++}
++
++fn is_png(bytes: &[u8]) -> bool {
++    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
++}
++
++fn is_jpeg(bytes: &[u8]) -> bool {
++    bytes.starts_with(&[0xff, 0xd8, 0xff])
++}
++
++fn is_bmp(bytes: &[u8]) -> bool {
++    bytes.starts_with(b"BM")
++}
++
++/// 原生（非 wasm）宿主与工具用：自带解码器。
++fn decode_image_builtin(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        if is_png(bytes) {
++            return png::decode(bytes);
++        }
++        if is_jpeg(bytes) {
++            return jpeg::decode(bytes);
++        }
++        if is_bmp(bytes) {
++            return bmp::decode(bytes);
++        }
+     }
+     if bytes.len() >= 0x20 && bytes.get(0..3) == Some(b"GE ") {
+         return decode_pgd_ge(bytes);
+@@ -25,14 +56,151 @@ pub fn decode_image(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
+     if bytes.len() >= 0x38 && bytes.get(0..4) == Some(b"PGD3") {
+         anyhow::bail!("PGD3 delta image requires a base-resource resolver");
+     }
++    if is_avif(bytes) {
++        return decode_via_host(bytes);
++    }
+     if looks_like_tga(bytes) {
+         return decode_tga(bytes);
+     }
+     anyhow::bail!("unsupported image signature");
+ }
+ 
++/// ISOBMFF ftyp box + AVIF brand。
++fn is_avif(bytes: &[u8]) -> bool {
++    bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"avif"
++}
++
++/// 宿主尚未解出这张图：引擎把这次 extcall 回卷到同一指令，下一帧重试。
++#[derive(Debug)]
++pub(crate) struct ImagePending;
++
++impl std::fmt::Display for ImagePending {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("host image decode pending")
++    }
++}
++
++impl std::error::Error for ImagePending {}
++
++/// 宿主原生解码（createImageBitmap，PNG/JPEG/BMP/AVIF）。返回 `[w:u32 LE][h:u32 LE][rgba]`；
++/// `None` = 还在解，不是失败——上层据此把调用回卷重试。
++#[cfg(target_arch = "wasm32")]
++fn decode_via_host(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
++    let payload = host_sena_image_request(bytes).ok_or_else(|| anyhow::Error::new(ImagePending))?;
++    let raw = payload.to_vec();
++    anyhow::ensure!(raw.len() >= 8, "host image payload too short: {}", raw.len());
++    let width = u32::from_le_bytes(raw[0..4].try_into().unwrap());
++    let height = u32::from_le_bytes(raw[4..8].try_into().unwrap());
++    let expected = bounded_rgba_len(width, height)?;
++    anyhow::ensure!(
++        raw.len() - 8 == expected,
++        "host image payload size mismatch: {} vs {width}x{height}x4",
++        raw.len() - 8
++    );
++    Ok(DecodedImage {
++        width,
++        height,
++        cell_width: width,
++        cell_height: height,
++        offset_x: 0,
++        offset_y: 0,
++        rgba: raw[8..].to_vec(),
++    })
++}
++
++#[cfg(target_arch = "wasm32")]
++#[wasm_bindgen::prelude::wasm_bindgen(js_namespace = globalThis)]
++extern "C" {
++    /// AVIF 静图：宿主用 createImageBitmap 原生解码，返回 `[w][h][rgba]`；
++    /// `None` = 尚未解完（引擎下一帧重试同一 extcall）。
++    #[wasm_bindgen(js_name = senaImageRequest)]
++    fn host_sena_image_request(bytes: &[u8]) -> Option<js_sys::Uint8Array>;
++    /// 视频桥（H.264/HEVC-in-MP4）：宿主创建 <video> 播放，返回
++    /// "W H DUR_MS"（来自网关 ffprobe 元数据）。
++    #[wasm_bindgen(js_name = senaVideoPrepare)]
++    pub(crate) fn host_sena_video_prepare(name: &str, bytes: &[u8]) -> Option<String>;
++    /// 当前展示帧："IDX PTS" / "EMPTY" / "ENDED"（RGBA 读共享槽）。
++    #[wasm_bindgen(js_name = senaVideoFrame)]
++    pub(crate) fn host_sena_video_frame(name: &str) -> Option<String>;
++    /// 循环/重播：currentTime=0 并继续播放。
++    #[wasm_bindgen(js_name = senaVideoRewind)]
++    pub(crate) fn host_sena_video_rewind(name: &str) -> Option<String>;
++    /// 播放状态与音量同步：playing=false 暂停；db 为百分之一 dB。
++    #[wasm_bindgen(js_name = senaVideoSync)]
++    pub(crate) fn host_sena_video_sync(name: &str, playing: bool, db: f32) -> Option<String>;
++}
++
++/// 宿主 <video> 每帧注入的 RGBA（零拷贝共享槽：JS 直写 wasm 内存固定区）。
++#[derive(Default, Clone)]
++pub(crate) struct VideoHostFrame {
++    pub idx: u32,
++    pub pts_ms: u32,
++    pub rgba: Vec<u8>,
++    /// JS 侧写完本帧后置位；只有 committed 的帧才允许被 next_frame 读取。
++    pub committed: bool,
++}
++
++#[cfg(target_arch = "wasm32")]
++static VIDEO_FRAMES: std::sync::LazyLock<
++    std::sync::Mutex<std::collections::HashMap<String, VideoHostFrame>>,
++> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
++
++/// 零拷贝注入视图：返回指向槽内固定缓冲的 wasm-memory 视图，JS 直接 `set()` 写入。
++/// 视频像素不经过 wasm-bindgen 边界传参——逐帧 146KB 边界拷贝会触发
++/// wasm 堆高频分配/增长（memmove 风暴，页面主线程 99% 卡死）。
++#[cfg(target_arch = "wasm32")]
++#[wasm_bindgen::prelude::wasm_bindgen(js_name = senaVideoWriteView)]
++pub fn video_write_view(name: &str, len: usize) -> Option<js_sys::Uint8Array> {
++    let mut map = VIDEO_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
++    let slot = map.entry(name.to_owned()).or_default();
++    if slot.rgba.len() != len {
++        // 首次分配或换尺寸：resize 一次。之后容量固定，地址不再变动。
++        slot.rgba.resize(len, 0);
++        slot.committed = false;
++    }
++    let mem = wasm_bindgen::memory();
++    let buffer = js_sys::WebAssembly::Memory::from(mem).buffer();
++    let ptr = slot.rgba.as_ptr() as u32;
++    Some(js_sys::Uint8Array::new_with_byte_offset_and_length(
++        &buffer,
++        ptr,
++        len as u32,
++    ))
++}
++
++/// JS 写完一帧后提交：置 idx/pts 并标记 committed，next_frame 才可见。
++#[cfg(target_arch = "wasm32")]
++#[wasm_bindgen::prelude::wasm_bindgen(js_name = senaVideoFrameCommit)]
++pub fn video_frame_commit(name: &str, idx: u32, pts_ms: u32) {
++    let mut map = VIDEO_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(slot) = map.get_mut(name) {
++        slot.idx = idx;
++        slot.pts_ms = pts_ms;
++        slot.committed = true;
++    }
++}
++
++/// 视频桥取帧 RGBA：宿主已提交的最新帧（未提交/无槽返回 None，语义同 "EMPTY"）。
++#[cfg(target_arch = "wasm32")]
++pub(crate) fn video_frame_slot(name: &str) -> Option<VideoHostFrame> {
++    let map = VIDEO_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
++    let slot = map.get(name)?;
++    if !slot.committed {
++        return None;
++    }
++    Some(slot.clone())
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn decode_via_host(_bytes: &[u8]) -> anyhow::Result<DecodedImage> {
++    anyhow::bail!("AVIF decoding is only available in the browser host")
++}
++
++#[cfg(not(target_arch = "wasm32"))]
+ mod bmp;
++#[cfg(not(target_arch = "wasm32"))]
+ mod jpeg;
++#[cfg(not(target_arch = "wasm32"))]
+ mod png;
+ 
+ /// Limit the new general-purpose image decoders before allocating pixel data.
+@@ -55,9 +223,69 @@ where
+     if bytes.len() >= 0x38 && bytes.get(0..4) == Some(b"PGD3") {
+         return decode_pgd3_delta(bytes, resolver);
+     }
++    if bytes.len() >= 8 && bytes.get(0..4) == Some(b"AVFD") {
++        return decode_avfd_delta(bytes, resolver);
++    }
+     decode_image(bytes)
+ }
+ 
++/// AVFD 差分条目：`AVFD` + u32 base 名长度 + base 名 + 内嵌 AVIF（带 alpha 覆盖层）。
++///
++/// 语义：base（已 AVIF 化）为底，差分层 alpha>=128 处用差分像素整体覆盖。
++/// 编码侧保证差分 alpha 是膨胀后的二值掩码，因此覆盖区域外的 base 像素
++/// 与原还原图逐像素等价；差分层 alpha<128 的像素不参与合成。
++fn decode_avfd_delta<F>(bytes: &[u8], resolver: &mut F) -> anyhow::Result<DecodedImage>
++where
++    F: FnMut(&str) -> anyhow::Result<Vec<u8>>,
++{
++    let name_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
++    let avif_start = 8usize
++        .checked_add(name_len)
++        .ok_or_else(|| anyhow::anyhow!("AVFD base name length overflow"))?;
++    anyhow::ensure!(
++        name_len > 0 && name_len <= 64 && avif_start <= bytes.len(),
++        "AVFD base name out of bounds"
++    );
++    let base_name = String::from_utf8_lossy(&bytes[8..avif_start]).into_owned();
++    let base_bytes = resolver(&base_name)?;
++    let base = match decode_image_with_resolver(&base_bytes, resolver) {
++        Ok(base) => base,
++        Err(err) if err.downcast_ref::<ImagePending>().is_some() => return Err(err),
++        Err(err) => return Err(anyhow::anyhow!("AVFD base {base_name:?} decode failed: {err}")),
++    };
++    let diff = decode_via_host(&bytes[avif_start..])?;
++    anyhow::ensure!(
++        diff.width == base.width && diff.height == base.height,
++        "AVFD layer {}x{} does not match base {}x{}",
++        diff.width,
++        diff.height,
++        base.width,
++        base.height
++    );
++    let mut rgba = base.rgba;
++    for (dst, src) in rgba.chunks_exact_mut(4).zip(diff.rgba.chunks_exact(4)) {
++        if src[3] >= 128 {
++            dst[0] = src[0];
++            dst[1] = src[1];
++            dst[2] = src[2];
++            dst[3] = 255;
++        } else if dst[3] == 0 {
++            dst[0] = 0;
++            dst[1] = 0;
++            dst[2] = 0;
++        }
++    }
++    Ok(DecodedImage {
++        width: base.width,
++        height: base.height,
++        cell_width: base.cell_width,
++        cell_height: base.cell_height,
++        offset_x: base.offset_x,
++        offset_y: base.offset_y,
++        rgba,
++    })
++}
++
+ fn decode_pgd3_delta<F>(bytes: &[u8], resolver: &mut F) -> anyhow::Result<DecodedImage>
+ where
+     F: FnMut(&str) -> anyhow::Result<Vec<u8>>,
+@@ -86,8 +314,11 @@ where
+         _ => anyhow::bail!("unsupported PGD3 bpp {bpp}"),
+     };
+     let base_bytes = resolver(&base_name)?;
+-    let mut base = decode_image_with_resolver(&base_bytes, resolver)
+-        .map_err(|err| anyhow::anyhow!("PGD3 base {base_name:?} decode failed: {err}"))?;
++    let mut base = match decode_image_with_resolver(&base_bytes, resolver) {
++        Ok(base) => base,
++        Err(err) if err.downcast_ref::<ImagePending>().is_some() => return Err(err),
++        Err(err) => return Err(anyhow::anyhow!("PGD3 base {base_name:?} decode failed: {err}")),
++    };
+     let mut stream = GeStream::new(Cursor::new(&bytes[..data_end], 0x38), unpacked_size);
+     xor_pgd3_stream(&mut base, offset_x, offset_y, width, height, pixel_size, &mut stream)?;
+     Ok(base)
+diff --git a/crates/pal-vm/src/msprite.rs b/crates/pal-vm/src/msprite.rs
+index f9627c7..7be6a66 100644
+--- a/crates/pal-vm/src/msprite.rs
++++ b/crates/pal-vm/src/msprite.rs
+@@ -5,6 +5,7 @@ mod mpeg;
+ mod audio;
+ use audio::MovieAudio;
+ use crate::audio::{AudioSystem, PalSoundGroup};
++use crate::msprite::audio::native_decibels;
+ use mpeg::MpegDecoder;
+ use wmv_decoder::{AsfWmv2Decoder, YuvFrame};
+ 
+@@ -66,9 +67,7 @@ impl MSpriteSystem {
+     ) -> anyhow::Result<LoadedMSprite> {
+         match movie_container(&bytes) {
+             MovieContainer::Mpeg => self.load_mpeg(name, bytes),
+-            MovieContainer::Mp4 => {
+-                anyhow::bail!("mp4 playback is not supported by the verified PAL profiles")
+-            }
++            MovieContainer::Video => self.load_video(name, bytes),
+             MovieContainer::Wmv | MovieContainer::Unknown => self.load_wmv(name, bytes),
+         }
+     }
+@@ -96,6 +95,36 @@ impl MSpriteSystem {
+         Ok(loaded)
+     }
+ 
++    /// ISOBMFF（H.264/HEVC in MP4）：字节交给宿主 `<video>` 播放。
++    /// 音轨随容器走 video 元素，音量经播放状态同步桥控制。
++    fn load_video(
++        &mut self,
++        name: impl Into<String>,
++        bytes: Vec<u8>,
++    ) -> anyhow::Result<LoadedMSprite> {
++        let name = name.into();
++        let mut decoder = VideoBridgeDecoder::open(&name, &bytes)?;
++        let first = decoder
++            .next_frame()?
++            .ok_or_else(|| anyhow::anyhow!("video stream produced no frame"))?;
++        let pts_ms = first.pts_ms;
++        let width = first.width;
++        let height = first.height;
++        let rgba = first.rgba;
++        let loaded = self.insert_loaded(
++            name.clone(),
++            bytes,
++            FrameSource::Video(decoder),
++            width,
++            height,
++            rgba,
++            pts_ms,
++        );
++        self.entries.get_mut(&loaded.handle).unwrap().audio =
++            MovieAudio::new(None, self.initial_gain());
++        Ok(loaded)
++    }
++
+     fn insert_loaded(
+         &mut self,
+         name: String,
+@@ -168,12 +197,37 @@ impl MSpriteSystem {
+     }
+ 
+     pub fn set_raw_audio_gain(&mut self, handle: MSpriteHandle, gain: i32) -> bool {
+-        self.entries.get_mut(&handle).is_some_and(|entry| entry.audio.set_gain(gain))
++        self.entries.get_mut(&handle).is_some_and(|entry| {
++            if let FrameSource::Video(decoder) = &entry.decoder {
++                #[cfg(target_arch = "wasm32")]
++                {
++                    let _ = crate::image::host_sena_video_sync(
++                        &decoder.name,
++                        entry.playing && !entry.finished,
++                        native_decibels(gain),
++                    );
++                }
++            }
++            entry.audio.set_gain(gain)
++        })
+     }
+ 
+     pub fn sync_audio(&mut self, audio: &mut AudioSystem) {
+         for entry in self.entries.values_mut() {
+             entry.audio.sync(audio, entry.playing && !entry.finished, entry.playback_pts_ms, entry.loop_generation);
++            if let FrameSource::Video(decoder) = &mut entry.decoder {
++                #[cfg(target_arch = "wasm32")]
++                {
++                    let playing = entry.playing && !entry.finished;
++                    // 宿主桥按状态变化驱动：仅在播放状态翻转时发 sync。
++                    // 每帧无条件通知会让宿主侧 play() 与浏览器暂停策略拉锯
++                    //（headless 下 video 被强暂停时形成每帧 play 重试风暴）。
++                    if decoder.last_sync_playing != Some(playing) {
++                        let _ = crate::image::host_sena_video_sync(&decoder.name, playing, f32::NAN);
++                        decoder.last_sync_playing = Some(playing);
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -317,6 +371,9 @@ impl MSpriteSystem {
+                         FrameSource::Mpeg(decoder) => entry
+                             .current_pts_ms
+                             .saturating_add(decoder.frame_duration_ms()),
++                        FrameSource::Video(decoder) => decoder
++                            .total_duration_ms
++                            .max(entry.current_pts_ms),
+                         #[cfg(test)]
+                         FrameSource::Frames { .. } => {
+                             entry.current_pts_ms.saturating_add(entry.frame_duration_ms)
+@@ -363,6 +420,12 @@ impl MSpriteSystem {
+                         break;
+                     }
+                 };
++                if frame.placeholder {
++                    // 宿主视频尚未出帧（EMPTY 占位）：本 tick 不推进该精灵，
++                    // 等下一个展示时钟再试。继续拉取会在同 tick 内死循环——
++                    // 占位源永不 ENDED、pts 永不越过 target_pts。
++                    break;
++                }
+                 if frame.pts_ms > target_pts {
+                     entry.pending_frame = Some(frame);
+                     break;
+@@ -498,6 +561,7 @@ impl std::fmt::Debug for MSpriteEntry {
+ enum FrameSource {
+     Wmv(AsfWmv2Decoder<Cursor<Vec<u8>>>),
+     Mpeg(MpegDecoder),
++    Video(VideoBridgeDecoder),
+     #[cfg(test)]
+     Frames {
+         frames: Vec<PresentedFrame>,
+@@ -511,13 +575,17 @@ struct PresentedFrame {
+     width: u32,
+     height: u32,
+     rgba: Vec<u8>,
++    /// 宿主视频尚未出帧的占位（EMPTY）：advance 拉取循环必须就此停住，
++    /// 否则占位源永不 ENDED、pts 永不超时——同一 tick 内死循环。
++    placeholder: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum MovieContainer {
+     Mpeg,
+     Wmv,
+-    Mp4,
++    /// ISOBMFF 容器（H.264/HEVC in MP4）：浏览器原生 <video> 硬解桥。
++    Video,
+     Unknown,
+ }
+ 
+@@ -527,12 +595,160 @@ fn movie_container(bytes: &[u8]) -> MovieContainer {
+     } else if bytes.len() >= 4 && bytes[..4] == [0x30, 0x26, 0xB2, 0x75] {
+         MovieContainer::Wmv
+     } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+-        MovieContainer::Mp4
++        MovieContainer::Video
+     } else {
+         MovieContainer::Unknown
+     }
+ }
+ 
++/// 宿主桥接帧：浏览器 `<video>` 解码后由 wasm 按展示时钟顺序消费。
++pub(super) struct BridgeFrame {
++    pub pts_ms: u32,
++    pub width: u32,
++    pub height: u32,
++    pub rgba: Vec<u8>,
++    /// 宿主视频尚未出帧的占位（EMPTY）：advance 拉取循环必须就此停住，
++    /// 否则占位源永不 ENDED、pts 永不超时——同一 tick 内死循环。
++    pub placeholder: bool,
++}
++
++/// ISOBMFF（H.264/HEVC in MP4）视频桥：字节交给宿主 `<video>` 原生硬解，
++/// wasm 按展示时钟顺序拉宿主当前帧。音画由 video 元素自身的播放时钟保证。
++pub(super) struct VideoBridgeDecoder {
++    name: String,
++    width: u32,
++    height: u32,
++    total_duration_ms: u32,
++    last_rgba: Vec<u8>,
++    last_pts_ms: u32,
++    ended: bool,
++    /// 上次发给宿主的播放状态（None = 尚未通知）；sync 按状态变化驱动。
++    #[cfg(target_arch = "wasm32")]
++    last_sync_playing: Option<bool>,
++    /// 上次返回给 advance 的槽帧序号：相等说明视频时钟未推进（返回占位）。
++    #[cfg(target_arch = "wasm32")]
++    last_returned_idx: u32,
++}
++
++impl VideoBridgeDecoder {
++    #[cfg(target_arch = "wasm32")]
++    fn open(name: &str, bytes: &[u8]) -> anyhow::Result<Self> {
++        let meta = crate::image::host_sena_video_prepare(name, bytes)
++            .ok_or_else(|| anyhow::anyhow!("host video prepare failed for {name:?}"))?;
++        let mut it = meta.split(' ');
++        let width: u32 = it
++            .next()
++            .and_then(|v| v.parse().ok())
++            .ok_or_else(|| anyhow::anyhow!("video meta missing width"))?;
++        let height: u32 = it
++            .next()
++            .and_then(|v| v.parse().ok())
++            .ok_or_else(|| anyhow::anyhow!("video meta missing height"))?;
++        let total_ms: u32 = it
++            .next()
++            .and_then(|v| v.parse().ok())
++            .ok_or_else(|| anyhow::anyhow!("video meta missing duration"))?;
++        anyhow::ensure!(width > 0 && height > 0, "video meta has zero dimensions");
++        Ok(Self {
++            name: name.to_owned(),
++            width,
++            height,
++            total_duration_ms: total_ms.max(1),
++            // 元数据到达前的占位黑帧；video 起播后由宿主真实帧接管。
++            last_rgba: vec![0; width as usize * height as usize * 4],
++            last_pts_ms: 0,
++            ended: false,
++            #[cfg(target_arch = "wasm32")]
++            last_sync_playing: None,
++            #[cfg(target_arch = "wasm32")]
++            last_returned_idx: u32::MAX,
++        })
++    }
++
++    #[cfg(target_arch = "wasm32")]
++    fn next_frame(&mut self) -> anyhow::Result<Option<BridgeFrame>> {
++        if self.ended {
++            return Ok(None);
++        }
++        let resp = crate::image::host_sena_video_frame(&self.name)
++            .ok_or_else(|| anyhow::anyhow!("host video frame failed"))?;
++        if resp == "ENDED" {
++            self.ended = true;
++            return Ok(None);
++        }
++        if resp == "EMPTY" {
++            // video 尚未起播：占位帧 + placeholder 标记，advance 据此停住。
++            return Ok(Some(BridgeFrame {
++                pts_ms: self.last_pts_ms,
++                width: self.width,
++                height: self.height,
++                rgba: self.last_rgba.clone(),
++                placeholder: true,
++            }));
++        }
++        // "IDX PTS"——RGBA 从宿主共享槽读取（rVFC 注入，无 base64 往返）。
++        let mut it = resp.splitn(3, ' ');
++        let idx: u32 = it
++            .next()
++            .and_then(|v| v.parse().ok())
++            .ok_or_else(|| anyhow::anyhow!("video frame missing index"))?;
++        let pts_ms: u32 = it
++            .next()
++            .and_then(|v| v.parse().ok())
++            .ok_or_else(|| anyhow::anyhow!("video frame missing pts"))?;
++        // 视频时钟停滞（缓冲/系统暂停）时槽里 committed 帧恒定：pts 不会
++        // 越过不断推进的 target_pts，advance 拉取循环会对同一帧无限
++        // apply——返回占位帧让本 tick 停住，等视频时钟出下一帧再消费。
++        if idx == self.last_returned_idx {
++            return Ok(Some(BridgeFrame {
++                pts_ms: self.last_pts_ms,
++                width: self.width,
++                height: self.height,
++                rgba: self.last_rgba.clone(),
++                placeholder: true,
++            }));
++        }
++        let slot = crate::image::video_frame_slot(&self.name)
++            .ok_or_else(|| anyhow::anyhow!("video frame slot empty"))?;
++        anyhow::ensure!(
++            slot.rgba.len() == self.width as usize * self.height as usize * 4,
++            "video frame payload mismatch: {} vs {}x{}x4",
++            slot.rgba.len(),
++            self.width,
++            self.height
++        );
++        let _ = idx;
++        self.last_returned_idx = idx;
++        self.last_rgba = slot.rgba;
++        self.last_pts_ms = pts_ms;
++        Ok(Some(BridgeFrame {
++            pts_ms,
++            width: self.width,
++            height: self.height,
++            rgba: self.last_rgba.clone(),
++            placeholder: false,
++        }))
++    }
++
++    #[cfg(not(target_arch = "wasm32"))]
++    fn open(name: &str, _bytes: &[u8]) -> anyhow::Result<Self> {
++        anyhow::bail!("video playback requires the browser host bridge ({name:?})")
++    }
++
++    #[cfg(not(target_arch = "wasm32"))]
++    fn next_frame(&mut self) -> anyhow::Result<Option<BridgeFrame>> {
++        anyhow::bail!("video playback requires the browser host bridge")
++    }
++
++    fn restart(&mut self) {
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = crate::image::host_sena_video_rewind(&self.name);
++        }
++        self.ended = false;
++    }
++}
++
+ fn finish_entry(entry: &mut MSpriteEntry) {
+     entry.audio.stop();
+     entry.playing = false;
+@@ -588,6 +804,7 @@ fn next_presented(source: &mut FrameSource) -> anyhow::Result<Option<PresentedFr
+                 width: frame.frame.width,
+                 height: frame.frame.height,
+                 rgba: yuv420_to_rgba(&frame.frame),
++                placeholder: false,
+             })),
+             None => Ok(None),
+         },
+@@ -598,10 +815,21 @@ fn next_presented(source: &mut FrameSource) -> anyhow::Result<Option<PresentedFr
+                     width: frame.width,
+                     height: frame.height,
+                     rgba: frame.rgba,
++                    placeholder: false,
+                 })),
+                 None => Ok(None),
+             }
+         }
++        FrameSource::Video(decoder) => match decoder.next_frame()? {
++            Some(frame) => Ok(Some(PresentedFrame {
++                pts_ms: frame.pts_ms,
++                width: frame.width,
++                height: frame.height,
++                rgba: frame.rgba,
++                placeholder: frame.placeholder,
++            })),
++            None => Ok(None),
++        },
+     }
+ }
+ 
+@@ -617,6 +845,10 @@ fn restart_source(
+             *next = 0;
+             Ok(None)
+         }
++        FrameSource::Video(decoder) => {
++            decoder.restart();
++            Ok(None)
++        }
+         FrameSource::Wmv(decoder) => {
+             *decoder = AsfWmv2Decoder::open(Cursor::new(bytes.to_vec()))?;
+             // Decode forward on the presentation clock. Preroll must retain
+@@ -688,6 +920,7 @@ mod tests {
+                 width: 1,
+                 height: 1,
+                 rgba: vec![pts_ms as u8, 0, 0, 255],
++                placeholder: false,
+             })
+             .collect();
+         let loaded = system.insert_loaded(
+@@ -846,6 +1079,6 @@ mod tests {
+         );
+         let mut mp4 = vec![0, 0, 0, 0x18];
+         mp4.extend_from_slice(b"ftyp");
+-        assert_eq!(movie_container(&mp4), MovieContainer::Mp4);
++        assert_eq!(movie_container(&mp4), MovieContainer::Video);
+     }
+ }
+diff --git a/crates/pal-vm/src/msprite/mpeg.rs b/crates/pal-vm/src/msprite/mpeg.rs
+index 1f94aaf..54aa7fa 100644
+--- a/crates/pal-vm/src/msprite/mpeg.rs
++++ b/crates/pal-vm/src/msprite/mpeg.rs
+@@ -101,6 +101,7 @@ impl MpegDecoder {
+             width: frame.width as u32,
+             height: frame.height as u32,
+             rgba,
++            placeholder: false,
+         }))
+     }
+ }
+diff --git a/crates/pal-vm/src/pgd_export_rgba.rs b/crates/pal-vm/src/pgd_export_rgba.rs
+new file mode 100644
+index 0000000..401b4bb
+--- /dev/null
++++ b/crates/pal-vm/src/pgd_export_rgba.rs
+@@ -0,0 +1,173 @@
++//! 把 pac 里所有图形条目（GE / PGD3 / JPEG）解码为原始 RGBA，供 AVIF 编码器消费。
++//!
++//! 输出：`<work>/raw/<pac>__<name>.raw`，格式 `RAW1 + w:u32 + h:u32 + rgba...`
++//! 同时输出 `<work>/index.tsv`：`pac \t name \t w \t h \t alpha \t raw_size \t entry_size \t kind`
++//!
++//! 差分图（PGD3）按 archive.dat profile 的查找顺序用原始 base 字节解码，
++//! 保证与运行时结果逐字节一致。
++
++use std::collections::HashMap;
++use std::fs;
++use std::io::Write as _;
++use std::path::{PathBuf};
++
++use anyhow::Result;
++use clap::Parser;
++
++#[derive(Parser, Debug)]
++struct Cli {
++    root: PathBuf,
++    #[arg(long, default_value = "_avif_work")]
++    work: String,
++    /// 跳过小于该字节量的条目（差分图过小时 AVIF 必然更大，不值得编码）
++    #[arg(long, default_value_t = 24_000)]
++    min_entry: usize,
++}
++
++const ORDER: &[&str] = &[
++    "csv", "movie", "bgm", "mask", "em", "sd", "ev", "etc", "bk", "se",
++    "system", "face", "voice", "st", "patch", "test", "face1", "st1",
++];
++
++fn main() -> Result<()> {
++    let cli = Cli::parse();
++    let work_dir = cli.root.join(&cli.work);
++    let raw_dir = work_dir.join("raw");
++    fs::create_dir_all(&raw_dir)?;
++
++    // 1. 建立全局条目索引：小写名 -> (pac, offset, size)
++    #[derive(Clone)]
++    struct Entry {
++        pac: String,
++        offset: u32,
++        size: u32,
++    }
++    let mut index: HashMap<String, Entry> = HashMap::new();
++    let mut pac_files: Vec<PathBuf> = Vec::new();
++    for entry in fs::read_dir(&cli.root)? {
++        let entry = entry?;
++        let path = entry.path();
++        let name = entry.file_name().to_string_lossy().to_string();
++        if name.to_ascii_lowercase().ends_with(".pac") {
++            pac_files.push(path);
++        }
++    }
++    pac_files.sort_by_key(|p| {
++        let base = p.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
++        ORDER.iter().position(|o| *o == base).unwrap_or(ORDER.len())
++    });
++    for pac_path in &pac_files {
++        let bytes = fs::read(pac_path)?;
++        if bytes.get(0..4) != Some(b"PAC ") {
++            continue;
++        }
++        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
++        let pac_stem = pac_path.file_stem().unwrap().to_string_lossy().to_string();
++        for i in 0..count {
++            let off = 0x804 + 40 * i;
++            let name = bytes[off..off + 32]
++                .split(|&b| b == 0)
++                .next()
++                .map(|b| String::from_utf8_lossy(b).into_owned())
++                .unwrap_or_default();
++            let size = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
++            let data_off = u32::from_le_bytes(bytes[off + 36..off + 40].try_into().unwrap());
++            index.entry(name.to_ascii_lowercase()).or_insert(Entry {
++                pac: pac_stem.clone(),
++                offset: data_off,
++                size,
++            });
++        }
++    }
++    println!("index: {} entries", index.len());
++
++    // 2. pac 原始字节单槽缓存（base 与差分通常在同一 pac，命中率极高）
++    let mut cached_pac: Option<String> = None;
++    let mut cached_bytes: Vec<u8> = Vec::new();
++    let mut read_entry = |key: &str| -> Option<Vec<u8>> {
++        let e = index.get(key)?;
++        if cached_pac.as_deref() != Some(e.pac.as_str()) {
++            cached_bytes = fs::read(cli.root.join(format!("{}.pac", e.pac))).ok()?;
++            cached_pac = Some(e.pac.clone());
++        }
++        let s = e.offset as usize;
++        let l = e.size as usize;
++        cached_bytes.get(s..s + l).map(<[u8]>::to_vec)
++    };
++
++    let tsv_file = fs::File::create(work_dir.join("index.tsv"))?;
++    let mut tsv = std::io::BufWriter::new(tsv_file);
++
++    for pac_path in &pac_files {
++        let bytes = fs::read(pac_path)?;
++        if bytes.get(0..4) != Some(b"PAC ") {
++            continue;
++        }
++        let pac_stem = pac_path.file_stem().unwrap().to_string_lossy().to_string();
++        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
++        let mut done = 0usize;
++
++        for i in 0..count {
++            let off = 0x804 + 40 * i;
++            let name = bytes[off..off + 32]
++                .split(|&b| b == 0)
++                .next()
++                .map(|b| String::from_utf8_lossy(b).into_owned())
++                .unwrap_or_default();
++            let size = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
++            let data_off = u32::from_le_bytes(bytes[off + 36..off + 40].try_into().unwrap());
++            let blob = &bytes[data_off as usize..(data_off + size) as usize];
++            let kind = if blob.get(0..3) == Some(b"GE ") {
++                "GE"
++            } else if blob.get(0..4) == Some(b"PGD3") {
++                "PGD3"
++            } else if blob.get(0..3) == Some(&[0xff, 0xd8, 0xff]) {
++                "JPEG"
++            } else if blob.starts_with(b"\x89PNG") {
++                "PNG"
++            } else {
++                "other"
++            };
++            if kind == "other" || kind == "PNG" || size < cli.min_entry as u32 {
++                writeln!(tsv, "{}\t{}\t0\t0\t0\t{}\t{}\t{}", pac_stem, name, blob.len(), size, kind)?;
++                continue;
++            }
++
++            let decode_result = pal_vm::image::decode_image_with_resolver(blob, &mut |res: &str| {
++                read_entry(&res.to_ascii_lowercase())
++                    .ok_or_else(|| anyhow::anyhow!("resolver miss {res}"))
++            });
++
++            let img = match decode_result {
++                Ok(img) => img,
++                Err(err) => {
++                    eprintln!("  decode fail {pac_stem}/{name}: {err}");
++                    writeln!(tsv, "{}\t{}\t0\t0\t0\t{}\t{}\t{}", pac_stem, name, blob.len(), size, kind)?;
++                    continue;
++                }
++            };
++
++            let has_alpha = img.rgba.chunks_exact(4).any(|px| px[3] != 255);
++            let raw_name = format!("{}__{}.raw", pac_stem, name);
++            let raw_path = raw_dir.join(&raw_name);
++            let mut f = fs::File::create(&raw_path)?;
++            f.write_all(b"RAW1")?;
++            f.write_all(&(img.width as u32).to_le_bytes())?;
++            f.write_all(&(img.height as u32).to_le_bytes())?;
++            f.write_all(&img.rgba)?;
++            drop(f);
++
++            writeln!(
++                tsv,
++                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++                pac_stem, name, img.width, img.height, has_alpha as u8,
++                12 + img.rgba.len(), size, kind
++            )?;
++            done += 1;
++        }
++        println!("{pac_stem}: {done} decoded");
++    }
++    tsv.flush()?;
++    println!("done -> {}", work_dir.join("index.tsv").display());
++    Ok(())
++}
+diff --git a/crates/pal-vm/src/pgd_jpegify.rs b/crates/pal-vm/src/pgd_jpegify.rs
+new file mode 100644
+index 0000000..8cecb34
+--- /dev/null
++++ b/crates/pal-vm/src/pgd_jpegify.rs
+@@ -0,0 +1,203 @@
++//! 把 pac 里"非 base"的 GE 位图重编码为 JPEG。
++//!
++//! GE 是 SoftPAL 的无损图形格式；对不透明的大图（背景、UI）用 JPEG q~90
++//! 重编码可以大幅缩小体积，而 pal-vm 的 `decode_image` 本来就支持 JPEG
++//! magic 嗅探，所以条目名保持不变即可。
++//!
++//! 只处理不被任何 PGD3 差分图引用的条目——PGD3 的 base 解码结果会被逐字节
++//! XOR，有损重编码会破坏所有差分。
++
++use std::collections::HashSet;
++use std::fs;
++use std::path::PathBuf;
++
++use anyhow::{Context, Result};
++use clap::Parser;
++use jpeg_encoder::{ColorType, Encoder};
++
++use pal_asset::Nls;
++
++#[derive(Parser, Debug)]
++struct Cli {
++    /// 游戏根目录（扫描所有 pac 收集 PGD3 base 名）
++    root: PathBuf,
++    /// 要处理的 pac 文件名（可多个）
++    #[arg(required = true)]
++    pac: Vec<String>,
++    #[arg(long, default_value_t = 88)]
++    quality: u8,
++    #[arg(long, default_value_t = false)]
++    dry_run: bool,
++    #[arg(long, default_value = "_windows_only/orig_pac")]
++    backup_dir: String,
++}
++
++fn main() -> Result<()> {
++    let cli = Cli::parse();
++
++    // 1. 收集所有 PGD3 base 名，避免破坏差分链
++    let mut bases: HashSet<String> = HashSet::new();
++    for entry in fs::read_dir(&cli.root)? {
++        let entry = entry?;
++        let name = entry.file_name().to_string_lossy().to_string();
++        if !name.to_ascii_lowercase().ends_with(".pac") {
++            continue;
++        }
++        let bytes = fs::read(entry.path())?;
++        if bytes.get(0..4) != Some(b"PAC ") {
++            continue;
++        }
++        for (_, _, blob) in iter_entries(&bytes) {
++            if blob.get(0..4) == Some(b"PGD3") && blob.len() >= 0x30 {
++                if let Ok(base) = base_name(blob) {
++                    bases.insert(base.to_ascii_lowercase());
++                }
++            }
++        }
++    }
++    println!("PGD3 base count: {}", bases.len());
++
++    let manager = pal_asset::ResourceManager::bootstrap(&cli.root, Nls::Gbk)?;
++    let _ = manager; // 预热；实际打开仍走 PacArchive
++
++    for pac_name in &cli.pac {
++        let path = cli.root.join(pac_name);
++        process_pac(&path, &bases, cli.quality, cli.dry_run, &cli.backup_dir)?;
++    }
++    Ok(())
++}
++
++fn iter_entries(bytes: &[u8]) -> impl Iterator<Item = (String, u32, &[u8])> + '_ {
++    let count = if bytes.get(0..4) == Some(b"PAC ") {
++        u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize
++    } else {
++        0
++    };
++    (0..count).map(move |i| {
++        let off = 0x804 + 40 * i;
++        let name = bytes[off..off + 32]
++            .split(|&b| b == 0)
++            .next()
++            .map(|b| String::from_utf8_lossy(b).into_owned())
++            .unwrap_or_default();
++        let size = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
++        let data_off = u32::from_le_bytes(bytes[off + 36..off + 40].try_into().unwrap());
++        (
++            name,
++            size,
++            bytes.get(data_off as usize..(data_off + size) as usize).unwrap_or(&[]),
++        )
++    })
++}
++
++fn base_name(blob: &[u8]) -> Result<String> {
++    let raw = blob
++        .get(0x0E..0x30)
++        .context("PGD3 base name out of bounds")?;
++    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
++    Ok(String::from_utf8_lossy(&raw[..end]).into_owned())
++}
++
++fn process_pac(path: &PathBuf, bases: &HashSet<String>, quality: u8, dry_run: bool, backup_dir: &str) -> Result<()> {
++    let data = fs::read(path)?;
++    if data.get(0..4) != Some(b"PAC ") {
++        anyhow::bail!("{} is not a PAC", path.display());
++    }
++    let count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
++
++    let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(count);
++    let mut names: Vec<String> = Vec::with_capacity(count);
++    let mut converted = 0usize;
++    let mut skipped_alpha = 0usize;
++    let mut skipped_base = 0usize;
++    let mut saved = 0usize;
++    let mut before = 0usize;
++
++    for (name, size, blob) in iter_entries(&data) {
++        before += size as usize;
++        let mut out = blob.to_vec();
++        if blob.get(0..3) == Some(b"GE ") && blob.len() >= 0x24 {
++            let base_key = name.to_ascii_lowercase();
++            if bases.contains(&base_key) {
++                skipped_base += 1;
++            } else if let Ok(img) = pal_vm::image::decode_image(&blob) {
++                let opaque = img.rgba.chunks_exact(4).all(|px| px[3] == 255);
++                if opaque {
++                    let mut jpg = Vec::with_capacity(blob.len() / 2);
++                    let mut enc = Encoder::new(&mut jpg, quality);
++                    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_1);
++                    let rgb: Vec<u8> = img
++                        .rgba
++                        .chunks_exact(4)
++                        .flat_map(|px| [px[0], px[1], px[2]])
++                        .collect();
++                    if enc
++                        .encode(&rgb, img.width as u16, img.height as u16, ColorType::Rgb)
++                        .is_ok()
++                        && jpg.len() < blob.len()
++                    {
++                        saved += blob.len() - jpg.len();
++                        out = jpg;
++                        converted += 1;
++                    }
++                } else {
++                    skipped_alpha += 1;
++                }
++            }
++        }
++        blobs.push(out);
++        names.push(name);
++    }
++
++    println!(
++        "{}: {} entries, converted {} (saved {:.1} MB of {:.1} MB), kept-alpha {}, kept-base {}",
++        path.file_name().unwrap().to_string_lossy(),
++        count,
++        converted,
++        saved as f64 / 1e6,
++        before as f64 / 1e6,
++        skipped_alpha,
++        skipped_base,
++    );
++    if dry_run || converted == 0 {
++        return Ok(());
++    }
++
++    let backup_root = path.parent().unwrap().join(backup_dir);
++    fs::create_dir_all(&backup_root)?;
++    let backup = backup_root.join(path.file_name().unwrap());
++    if !backup.exists() {
++        fs::copy(path, &backup)?;
++        println!("  backup -> {}", backup.display());
++    }
++
++    // 重建 pac
++    let header_end = 0x804usize;
++    let mut out = Vec::with_capacity(before - saved + header_end + 40 * count);
++    out.extend_from_slice(&data[..header_end]);
++    let mut cursor = (header_end + 40 * count) as u32;
++    let mut index = Vec::with_capacity(40 * count);
++    let mut body = Vec::with_capacity(before - saved);
++    for (name, blob) in names.iter().zip(blobs.iter()) {
++        let raw = name.as_bytes();
++        index.extend_from_slice(&raw[..raw.len().min(32)]);
++        if raw.len() < 32 {
++            index.extend(std::iter::repeat(0u8).take(32 - raw.len()));
++        }
++        index.extend_from_slice(&((blob.len() as u32).to_le_bytes()));
++        index.extend_from_slice(&cursor.to_le_bytes());
++        body.extend_from_slice(blob);
++        cursor += blob.len() as u32;
++    }
++    out.extend_from_slice(&index);
++    out.extend_from_slice(&body);
++
++    let tmp = path.with_extension("pac.tmp");
++    fs::write(&tmp, &out)?;
++    fs::rename(&tmp, path)?;
++    println!("  wrote {}: {:.1} MB (was {:.1} MB)",
++        path.display(),
++        out.len() as f64 / 1e6,
++        data.len() as f64 / 1e6);
++    Ok(())
++}

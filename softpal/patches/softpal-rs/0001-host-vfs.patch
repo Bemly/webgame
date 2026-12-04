@@ -1,0 +1,564 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index eb03396..395d280 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2273,6 +2273,12 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
+ 
++[[package]]
++name = "jpeg-encoder"
++version = "0.6.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
++
+ [[package]]
+ name = "js-sys"
+ version = "0.3.107"
+@@ -3311,6 +3317,7 @@ dependencies = [
+  "env_logger 0.11.10",
+  "game-network",
+  "jpeg-decoder",
++ "jpeg-encoder",
+  "js-sys",
+  "kira",
+  "libc",
+diff --git a/Cargo.toml b/Cargo.toml
+index 19581bf..5608c71 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -29,3 +29,9 @@ softbuffer = "0.4.8"
+ wmv-decoder = { path = "crates/na_wmv_player", default-features = false, features = ["video-only", "audio"] }
+ plmpeg = { path = "crates/plmpeg" }
+ na_mpeg2_decoder = { path = "crates/na_mpeg2_decoder" }
++
++# 浏览器产物以体积+加载速度为先；native 桌面版走 --profile dev 或自带 opt-level。
++[profile.release]
++opt-level = 3
++codegen-units = 1
++strip = "debuginfo"
+diff --git a/crates/pal-asset/src/decrypt.rs b/crates/pal-asset/src/decrypt.rs
+index 618e552..4aa1853 100644
+--- a/crates/pal-asset/src/decrypt.rs
++++ b/crates/pal-asset/src/decrypt.rs
+@@ -28,3 +28,52 @@ pub fn decrypt_pal_dollar_file(name: &str, data: &mut [u8]) -> Result<bool> {
+     decrypt_dollar_payload(&mut data[0x10..]);
+     Ok(true)
+ }
++
++
++/// Decrypt a loose `$`-prefixed file when its payload is still encrypted.
++///
++/// The engine assumes a loose file was already unpacked, but translated
++/// releases ship `TEXT.DAT` loose *and* encrypted. Decrypt speculatively and
++/// keep the result only when the payload then walks as sequential text
++/// records, so an already-plaintext table is never double-decrypted.
++pub fn decrypt_loose_dollar_file(name: &str, data: &mut [u8]) -> Result<bool> {
++    if data.first().copied() != Some(b'$') || data.len() < 0x30 {
++        return Ok(false);
++    }
++    let mut candidate = data.to_vec();
++    decrypt_dollar_payload(&mut candidate[0x10..]);
++    if !looks_like_text_records(&candidate) {
++        return Ok(false);
++    }
++    data.copy_from_slice(&candidate);
++    Ok(true)
++}
++
++/// True when the payload after the 16-byte header walks as records whose ids
++/// start at zero and increase by one.
++fn looks_like_text_records(bytes: &[u8]) -> bool {
++    let mut position = 0x10usize;
++    for expected in 0..8u32 {
++        if position + 4 > bytes.len() {
++            return false;
++        }
++        let id = u32::from_le_bytes([
++            bytes[position],
++            bytes[position + 1],
++            bytes[position + 2],
++            bytes[position + 3],
++        ]);
++        if id != expected {
++            return false;
++        }
++        let start = position + 4;
++        let Some(length) = bytes[start..].iter().position(|&byte| byte == 0) else {
++            return false;
++        };
++        if length > 4096 {
++            return false;
++        }
++        position = start + length + 1;
++    }
++    true
++}
+diff --git a/crates/pal-asset/src/resource.rs b/crates/pal-asset/src/resource.rs
+index a1fe495..0b70c8a 100644
+--- a/crates/pal-asset/src/resource.rs
++++ b/crates/pal-asset/src/resource.rs
+@@ -196,6 +196,8 @@ impl ResourceManager {
+         // data carries the raw (encrypted) payload and needs the dollar-file transform.
+         if matches!(asset.source, AssetSource::Pac { .. }) {
+             decrypt_pal_dollar_file(name, &mut asset.bytes)?;
++        } else {
++            crate::decrypt::decrypt_loose_dollar_file(name, &mut asset.bytes)?;
+         }
+         Ok(asset)
+     }
+diff --git a/crates/pal-vm/Cargo.toml b/crates/pal-vm/Cargo.toml
+index 94797d2..2c5bc24 100644
+--- a/crates/pal-vm/Cargo.toml
++++ b/crates/pal-vm/Cargo.toml
+@@ -35,11 +35,26 @@ name = "dump-resource"
+ path = "src/dump_resource.rs"
+ required-features = ["cli"]
+ 
++[[bin]]
++name = "pgd-jpegify"
++path = "src/pgd_jpegify.rs"
++required-features = ["cli"]
++
++[[bin]]
++name = "pgd-export-rgba"
++path = "src/pgd_export_rgba.rs"
++required-features = ["cli"]
++
++[[bin]]
++name = "avfd-export"
++path = "src/avfd_export.rs"
++required-features = ["cli"]
++
+ [features]
+ nfs = ["dep:game-network", "game-network/nfs", "pal-asset/nfs"]
+ smb = ["dep:game-network", "game-network/smb", "pal-asset/smb"]
+ default = ["desktop", "device-audio"]
+-cli = ["dep:clap", "dep:env_logger"]
++cli = ["dep:clap", "dep:env_logger", "dep:jpeg-encoder"]
+ desktop = ["cli", "dep:bytemuck", "dep:pollster", "dep:softbuffer", "dep:wgpu", "dep:winit"]
+ device-audio = ["kira/cpal"]
+ # Platform shells pull PCM from Kira through the C ABI instead of using CPAL.
+@@ -60,6 +75,7 @@ pal-script.workspace = true
+ na_mpeg2_decoder.workspace = true
+ png = "0.17"
+ jpeg-decoder = { version = "=0.3.2", default-features = false }
++jpeg-encoder = { version = "0.6", optional = true, default-features = false }
+ symphonia = { version = "=0.5.5", default-features = false, features = ["mp1", "mp2", "mp3"] }
+ sha2 = { version = "=0.10.9", default-features = false }
+ pollster = { workspace = true, optional = true }
+@@ -92,6 +108,7 @@ web-sys = { version = "0.3", features = [
+     "HtmlCanvasElement",
+     "ImageData",
+     "KeyboardEvent",
++    "Location",
+     "MouseEvent",
+     "Performance",
+     "Window",
+diff --git a/crates/pal-vm/src/assets.rs b/crates/pal-vm/src/assets.rs
+index d5b5e55..c0a3c41 100644
+--- a/crates/pal-vm/src/assets.rs
++++ b/crates/pal-vm/src/assets.rs
+@@ -16,6 +16,19 @@ pub struct CoreAssets {
+     pub script: LoadedAsset,
+     pub file_dat: LoadedAsset,
+     pub text_dat: LoadedAsset,
++    /// Byte offset of each `[u32 id][NUL-terminated text]` record in `text_dat`.
++    ///
++    /// Releases disagree on what a script passes to a text call: the Koikake
++    /// family passes the byte offset itself, while this build passes the
++    /// record id. Keeping the id map lets the resolver serve both without
++    /// changing the offset path.
++    pub text_id_offsets: std::collections::HashMap<u32, usize>,
++    /// True when `text_dat` stores UTF-8 strings instead of the release's
++    /// legacy codepage.
++    ///
++    /// Repacked Chinese releases convert the table so the script text is real
++    /// UTF-8; detecting it once at load keeps every read path unchanged.
++    pub text_dat_utf8: bool,
+     pub mem_dat: LoadedAsset,
+     pub point_dat: LoadedAsset,
+     pub graphic_dat: Option<LoadedAsset>,
+@@ -32,6 +45,13 @@ pub struct CoreAssets {
+     /// The newer DLL capability set accompanies the registered command table.
+     /// Its overlapping extcall coordinates need a separate dispatch profile.
+     pub registered_softpal: bool,
++    /// True only for the localized release whose text needs the glyph-tunnel
++    /// restore (see `text_tunnel::detect_enabled`); a stock release keeps its
++    /// stored characters untouched.
++    pub text_tunnel: bool,
++    /// Character substitution table from the game's own `uif_config.json`
++    /// (AI-translation releases). Takes precedence over `text_tunnel`.
++    pub uif_substitution: Option<crate::uif_substitution::SubstitutionMap>,
+     pub point_table: PointTable,
+     pub graphic_index: Option<GraphicIndex>,
+ }
+@@ -44,6 +64,8 @@ impl CoreAssets {
+         let native_build = native_profile::detect_native_build(resource_manager.root());
+         let registered_softpal =
+             native_profile::has_registered_dispatch_exports(resource_manager.root());
++        // 诊断：profile 判定决定 select_archive_profile(0) 与注册版扩展可用性。
++        log::info!("[trace-profile] registered_softpal={registered_softpal}");
+         if registered_softpal && !resource_manager.last_path_wins() {
+             resource_manager.set_last_path_wins(true);
+             resource_manager.select_archive_profile(0)?;
+@@ -64,7 +86,14 @@ impl CoreAssets {
+         let file_dat = resource_manager.open_decrypting("File.dat")?;
+         let file_dat_layout = FileDatLayout::detect(&file_dat.bytes);
+         let text_dat = resource_manager.open_decrypting("Text.dat")?;
++        let text_id_offsets = build_text_id_offsets(&text_dat.bytes);
++        let text_dat_utf8 = detect_text_dat_utf8(&text_dat.bytes);
+         let text_dat_multilingual = multilingual_text_table(&text_dat.bytes);
++        let text_tunnel = crate::text_tunnel::detect_enabled(&text_dat.bytes);
++        let uif_substitution = crate::uif_substitution::SubstitutionMap::from_config_bytes(
++            &pal_asset::vfs::read_all(&resource_manager.root().join("uif_config.json"))
++                .unwrap_or_default(),
++        );
+         let mem_dat = resource_manager.open_decrypting("Mem.dat")?;
+         let point_dat = resource_manager.open_decrypting("Point.dat")?;
+         let point_table = PointTable::parse(&point_dat.bytes)?;
+@@ -101,6 +130,8 @@ impl CoreAssets {
+             script,
+             file_dat,
+             text_dat,
++            text_id_offsets,
++            text_dat_utf8,
+             mem_dat,
+             point_dat,
+             graphic_dat,
+@@ -110,6 +141,8 @@ impl CoreAssets {
+             script_entry_pc,
+             extended_softpal,
+             registered_softpal,
++            text_tunnel,
++            uif_substitution,
+             point_table,
+             graphic_index,
+         })
+@@ -554,3 +587,91 @@ fn graphic_c_string(bytes: &[u8]) -> Option<String> {
+     }
+     Some(String::from_utf8_lossy(&bytes[..end]).to_string())
+ }
++
++
++/// Index `[u32 id][NUL-terminated string]` text records by id.
++///
++/// The table carries no separate index, but the records are laid out
++/// back-to-back from offset zero, so a linear walk recovers every id.
++fn build_text_id_offsets(bytes: &[u8]) -> std::collections::HashMap<u32, usize> {
++    // `$TEXT_LIST__N` releases carry a 16-byte header before the first record;
++    // the bare layouts start at zero. Keep whichever walk indexes more records.
++    let at_zero = walk_text_records(bytes, 0);
++    let at_header = walk_text_records(bytes, 0x10);
++    if at_header.len() > at_zero.len() {
++        at_header
++    } else {
++        at_zero
++    }
++}
++
++fn walk_text_records(bytes: &[u8], start_at: usize) -> std::collections::HashMap<u32, usize> {
++    let mut map = std::collections::HashMap::new();
++    let mut position = start_at;
++    while position + 4 <= bytes.len() {
++        let id = u32::from_le_bytes([
++            bytes[position],
++            bytes[position + 1],
++            bytes[position + 2],
++            bytes[position + 3],
++        ]);
++        let start = position + 4;
++        let Some(length_bytes) = bytes[start..].iter().position(|&byte| byte == 0) else {
++            break;
++        };
++        // Records are id-ordered from zero; a walk that drifts is reading the
++        // header as data and must be discarded rather than trusted because it
++        // happened to find more "records".
++        if id != map.len() as u32 {
++            break;
++        }
++        map.entry(id).or_insert(position);
++        position = start + length_bytes + 1;
++        if bytes.len().saturating_sub(position) < 4 {
++            break;
++        }
++        // Reject walks that landed on a non-record: ids are dense and start at 0.
++        if map.len() > bytes.len() / 5 {
++            break;
++        }
++    }
++    map
++}
++
++
++/// True when the text table's records are UTF-8.
++///
++/// Only the record payload is inspected: the `$TEXT_LIST__` header is ASCII in
++/// every layout. A table that fails strict UTF-8 validation keeps the legacy
++/// codepage path.
++fn detect_text_dat_utf8(bytes: &[u8]) -> bool {
++    let mut position = 0x10usize;
++    let mut saw_non_ascii = false;
++    let mut inspected = 0usize;
++    while position + 4 <= bytes.len() && inspected < 32 {
++        let start = position + 4;
++        let Some(length) = bytes[start..].iter().position(|&byte| byte == 0) else {
++            break;
++        };
++        let Ok(text) = std::str::from_utf8(&bytes[start..start + length]) else {
++            return false;
++        };
++        if text.chars().any(|ch| (ch as u32) > 0x7F) {
++            saw_non_ascii = true;
++        }
++        inspected += 1;
++        position = start + length + 1;
++    }
++    saw_non_ascii
++}
++
++impl CoreAssets {
++    /// Encoding to use for `text_dat` records.
++    pub fn text_dat_nls(&self, fallback: pal_asset::Nls) -> pal_asset::Nls {
++        if self.text_dat_utf8 {
++            pal_asset::Nls::Utf8
++        } else {
++            fallback
++        }
++    }
++}
+diff --git a/crates/pal-vm/src/host_fs.rs b/crates/pal-vm/src/host_fs.rs
+new file mode 100644
+index 0000000..a4b6be4
+--- /dev/null
++++ b/crates/pal-vm/src/host_fs.rs
+@@ -0,0 +1,188 @@
++//! File IO behind the save system.
++//!
++//! Native builds keep using `std::fs`. wasm32 has no filesystem at all, which
++//! made every `savesystemdata` call fail and left `Q.Save` inert in the browser.
++//! On wasm the logical path becomes the key of a host-side blob store, so the
++//! engine's save code keeps its shape and only the transport changes.
++
++use std::io;
++use std::io::{Read, Seek};
++use std::path::Path;
++
++#[cfg(target_arch = "wasm32")]
++mod host {
++    use wasm_bindgen::prelude::*;
++
++    #[wasm_bindgen]
++    extern "C" {
++        #[wasm_bindgen(js_namespace = globalThis, js_name = senaHostSaveBlob, catch)]
++        fn save_blob(path: &str, bytes: &[u8]) -> Result<bool, JsValue>;
++
++        #[wasm_bindgen(js_namespace = globalThis, js_name = senaHostLoadBlob, catch)]
++        fn load_blob(path: &str) -> Result<Option<Vec<u8>>, JsValue>;
++
++        #[wasm_bindgen(js_namespace = globalThis, js_name = senaHostHasBlob, catch)]
++        fn has_blob(path: &str) -> Result<bool, JsValue>;
++
++        #[wasm_bindgen(js_namespace = globalThis, js_name = senaHostRemoveBlob, catch)]
++        fn remove_blob(path: &str) -> Result<bool, JsValue>;
++    }
++
++    pub fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
++        match save_blob(path, bytes) {
++            Ok(true) => Ok(()),
++            Ok(false) => Err("host store rejected the blob".to_owned()),
++            Err(err) => Err(format!("host store unavailable: {err:?}")),
++        }
++    }
++
++    pub fn read(path: &str) -> Result<Vec<u8>, String> {
++        match load_blob(path) {
++            Ok(Some(bytes)) => Ok(bytes),
++            Ok(None) => Err("no such blob".to_owned()),
++            Err(err) => Err(format!("host store unavailable: {err:?}")),
++        }
++    }
++
++    pub fn exists(path: &str) -> bool {
++        has_blob(path).unwrap_or(false)
++    }
++
++    pub fn remove(path: &str) -> Result<(), String> {
++        match remove_blob(path) {
++            Ok(_) => Ok(()),
++            Err(err) => Err(format!("host store unavailable: {err:?}")),
++        }
++    }
++}
++
++#[cfg(target_arch = "wasm32")]
++fn key(path: &Path) -> String {
++    path.to_string_lossy().replace('\\', "/")
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
++    host::write(&key(path), bytes).map_err(io::Error::other)
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn read(path: &Path) -> io::Result<Vec<u8>> {
++    host::read(&key(path)).map_err(io::Error::other)
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn read_to_string(path: &Path) -> io::Result<String> {
++    let bytes = read(path)?;
++    Ok(String::from_utf8_lossy(&bytes).into_owned())
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn exists(path: &Path) -> bool {
++    host::exists(&key(path))
++}
++
++/// The browser store is flat, so directories never need to be created.
++#[cfg(target_arch = "wasm32")]
++pub fn create_dir_all(_path: &Path) -> io::Result<()> {
++    Ok(())
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
++    std::fs::write(path, bytes)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn read(path: &Path) -> io::Result<Vec<u8>> {
++    std::fs::read(path)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn read_to_string(path: &Path) -> io::Result<String> {
++    std::fs::read_to_string(path)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn exists(path: &Path) -> bool {
++    path.exists()
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn create_dir_all(path: &Path) -> io::Result<()> {
++    std::fs::create_dir_all(path)
++}
++
++/// Reader for a save blob.
++///
++/// Native builds keep the plain `File` handle; wasm wraps the host bytes in a
++/// cursor so the existing `Read + Seek` parsing code works unchanged.
++pub struct Blob {
++    #[cfg(not(target_arch = "wasm32"))]
++    file: std::fs::File,
++    #[cfg(target_arch = "wasm32")]
++    cursor: io::Cursor<Vec<u8>>,
++}
++
++impl std::io::Read for Blob {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            self.file.read(buf)
++        }
++        #[cfg(target_arch = "wasm32")]
++        {
++            self.cursor.read(buf)
++        }
++    }
++}
++
++impl std::io::Seek for Blob {
++    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            self.file.seek(pos)
++        }
++        #[cfg(target_arch = "wasm32")]
++        {
++            self.cursor.seek(pos)
++        }
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn open(path: &Path) -> io::Result<Blob> {
++    Ok(Blob {
++        file: std::fs::File::open(path)?,
++    })
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn open(path: &Path) -> io::Result<Blob> {
++    Ok(Blob {
++        cursor: io::Cursor::new(read(path)?),
++    })
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn remove(path: &Path) -> io::Result<()> {
++    host::remove(&key(path)).map_err(io::Error::other)
++}
++
++#[cfg(target_arch = "wasm32")]
++pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    let bytes = read(from)?;
++    let length = bytes.len() as u64;
++    write(to, &bytes)?;
++    Ok(length)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn remove(path: &Path) -> io::Result<()> {
++    std::fs::remove_file(path)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    std::fs::copy(from, to)
++}
+diff --git a/crates/pal-vm/src/lib.rs b/crates/pal-vm/src/lib.rs
+index 05b9990..cf52689 100644
+--- a/crates/pal-vm/src/lib.rs
++++ b/crates/pal-vm/src/lib.rs
+@@ -4,6 +4,7 @@
+ //! It owns the window/event loop boundary, the wgpu renderer, and the VM runtime.
+ 
+ pub mod abi;
++mod alloc_guard;
+ pub mod animation;
+ #[cfg(feature = "desktop")]
+ pub mod app;
+@@ -16,6 +17,7 @@ pub mod engine;
+ pub mod event;
+ pub mod ffi;
+ pub mod font;
++pub mod host_fs;
+ pub mod fx;
+ pub mod image;
+ pub mod input;
+@@ -27,6 +29,8 @@ pub mod platform_time;
+ pub mod renderer;
+ pub mod runtime;
+ mod save_format;
++mod text_tunnel;
++mod uif_substitution;
+ pub mod scene;
+ pub mod sprite;
+ pub mod system;
+@@ -35,6 +39,11 @@ pub mod task;
+ #[cfg(all(feature = "desktop", target_arch = "wasm32", target_os = "unknown"))]
+ pub mod wasm_entry;
+ 
++/// Refuses implausible single allocations so a corrupt size cannot turn into
++/// an undiagnosable `capacity overflow` on wasm32.
++#[global_allocator]
++static GLOBAL_ALLOCATOR: alloc_guard::GuardedAllocator = alloc_guard::GuardedAllocator;
++
+ pub use animation::{
+     AnimationFrameRecord, AnimationHandle, PalAnimationFrameRecord, PalSequenceAnimationDesc,
+     PalSheetAnimationDesc, SequenceAnimationDesc, SheetAnimationAxis, SheetAnimationDesc,
