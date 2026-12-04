@@ -1,0 +1,4 @@
+[submodule "softpal/upstream/softpal-rs"]
+	path = softpal/upstream/softpal-rs
+	url = https://github.com/xmoezzz/softpal-rs.git
+	branch = main

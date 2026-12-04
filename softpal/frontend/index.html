@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Sena · 浏览器版</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%E2%99%A6%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="stage">
+    <canvas id="sena-canvas" width="1280" height="720" tabindex="0"></canvas>
+
+    <div id="overlay">
+      <div class="panel">
+        <div class="title">Sena</div>
+        <div class="subtitle">SoftPAL 游戏 · 浏览器运行版</div>
+        <div class="progress"><div id="progress-bar"></div></div>
+        <div id="status">正在读取游戏清单…</div>
+        <div class="hint">首次载入需要解包资源，请稍候</div>
+      </div>
+    </div>
+
+    <div id="error-panel" hidden>
+      <div class="error-head">
+        <span>运行错误</span>
+        <div class="error-actions">
+          <button id="copy-error">复制</button>
+          <button id="dismiss-error">关闭</button>
+        </div>
+      </div>
+      <pre id="error-text"></pre>
+    </div>
+
+    <div id="toolbar">
+      <span id="game-title">Sena</span>
+      <label for="nls">文本编码</label>
+      <select id="nls">
+        <option value="sjis" selected>Shift-JIS</option>
+        <option value="gbk">GBK</option>
+        <option value="utf8">UTF-8</option>
+      </select>
+      <button id="reload">重载</button>
+      <button id="fullscreen">全屏</button>
+    </div>
+  </div>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

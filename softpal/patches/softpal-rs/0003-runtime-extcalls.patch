@@ -1,0 +1,2050 @@
+diff --git a/crates/pal-vm/src/engine.rs b/crates/pal-vm/src/engine.rs
+index ca62892..b662b63 100644
+--- a/crates/pal-vm/src/engine.rs
++++ b/crates/pal-vm/src/engine.rs
+@@ -150,6 +150,13 @@ impl Engine {
+                         &mut resource_manager,
+                         startup_config.system_dat.as_ref(),
+                     )?;
++                    log::info!(
++                        "text table: records_indexed={} multilingual={} utf8={} head={:02X?}",
++                        core_assets.text_id_offsets.len(),
++                        core_assets.text_dat_multilingual,
++                        core_assets.text_dat_utf8,
++                        &core_assets.text_dat.bytes[16..32.min(core_assets.text_dat.bytes.len())],
++                    );
+                     log::info!(
+                         "loaded PAL assets: script_check=0x{:08X}, entry=0x{:08X}, points={}, \
+                          file_dat=0x{:X}, text_dat=0x{:X}, mem_dat=0x{:X}, graphic_entries={}",
+@@ -305,6 +312,14 @@ impl Engine {
+         Ok(())
+     }
+ 
++    /// Host-driven script jump used by front-ends that supply their own menu.
++    pub fn goto_pc(&mut self, pc: u32) -> bool {
++        match self.runtime.as_mut() {
++            Some(runtime) => runtime.jump_to_pc(pc),
++            None => false,
++        }
++    }
++
+     pub fn runtime(&self) -> Option<&ScriptRuntime> {
+         self.runtime.as_ref()
+     }
+@@ -556,6 +571,14 @@ impl Engine {
+                     let _ = self.task_system.free(handle);
+                     runtime.suspend_wait_for_modal();
+                 }
++            } else if button_outcome.callback_queued && runtime.should_suspend_frame_wait_for_modal() {
++                // Title menus that poll `wait frame` still expect the clicked
++                // button's gosub to run; release the frame wait so the queue
++                // is injected on this frame.
++                if let Some(handle) = runtime.pending_wait_handle() {
++                    let _ = self.task_system.free(handle);
++                }
++                runtime.suspend_frame_wait_for_modal();
+             } else if button_outcome.consumed_any() {
+                 if let Some(handle) = runtime.pending_wait_handle() {
+                     let _ = self.task_system.free(handle);
+@@ -582,6 +605,14 @@ impl Engine {
+                 }
+                 text_reveal_consumed_push = true;
+             }
++
++            // 菜单由逐帧轮询驱动时，释放帧等待，让排队的按钮回调在本帧执行
++            if runtime.should_suspend_frame_wait_for_modal() {
++                if let Some(handle) = runtime.pending_wait_handle() {
++                    let _ = self.task_system.free(handle);
++                }
++                runtime.suspend_frame_wait_for_modal();
++            }
+         }
+ 
+         // Tips scripts poll their own geometry and mouse state while ADV is
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index 8fffd6c..0a3d5b9 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -21,7 +21,7 @@ use crate::config::{
+ };
+ use crate::effect::PalEffectSystem;
+ use crate::font::{PalFontProfile, PalFontSystem};
+-use crate::image::{decode_image, decode_image_with_resolver, DecodedImage};
++use crate::image::{decode_image, decode_image_with_resolver, DecodedImage, ImagePending};
+ use crate::input::{PalInputState, PalKey, PalMouseButton};
+ use crate::msprite::{MSpriteHandle, MSpriteSystem, MSPRITE_STATE_FINISHED};
+ use crate::save_format::{
+@@ -74,6 +74,7 @@ fn primary_extcall_for_profile(opcode: u16, registered: bool) -> Option<(u16, u1
+     }
+ }
+ mod select;
++mod favoice;
+ mod sprite_surface;
+ mod font_resource;
+ #[cfg(test)]
+@@ -299,6 +300,8 @@ enum ExtCallOutcome {
+     Skip,
+     /// Handler cannot proceed; caller should set UnsupportedExtCall status.
+     Block,
++    /// 图像解码尚未完成：把栈顶参数原样恢复、pc 回卷到本指令，下一帧重跑。
++    Retry,
+ }
+ 
+ /// Request for a blocking wait task emitted by the script VM.
+@@ -332,6 +335,13 @@ pub struct ScriptRuntime {
+     entry_pc: u32,
+     vars: Vec<i32>,
+     stack: Vec<i32>,
++    /// Consecutive pushes since the last value-stack consumption.
++    ///
++    /// The script compiler emits `push arg0 .. push argN; extcall`, so this run
++    /// length is the argument count of an extcall the runtime has no signature
++    /// for. Consuming that many keeps the stack balanced instead of stranding
++    /// handles that a later `pop arg_base` would mistake for a frame base.
++    push_run: u32,
+     argument_stack: Vec<i32>,
+     call_stack: Vec<u32>,
+     status: RuntimeStatus,
+@@ -373,6 +383,11 @@ pub struct ScriptRuntime {
+     /// `access_clear`. Native stores packed bits in PAL task data and a file
+     /// access table; Rust keeps the resolved key/id for menu/save predicates.
+     access_updates: BTreeMap<String, u8>,
++    /// Favorite-voice ("FAVOICE") collection used by category 18 indexes
++    /// 0x32/0x3B/0x3C/0x40/0x41/0x4F. The handlers live inside the packed
++    /// Game.exe, so the contract below is recovered from every call site in
++    /// SCRIPT.SRC (see the comments on the handler methods).
++    favoice: favoice::FavoiceState,
+     action_state: ActionSubsystemState,
+     action_audio_requests: Vec<(i32, bool, i32)>,
+     effect_system: PalEffectSystem,
+@@ -1440,6 +1455,7 @@ impl ScriptRuntime {
+             entry_pc,
+             vars: vec![0; DEFAULT_VAR_COUNT],
+             stack: Vec::new(),
++            push_run: 0,
+             argument_stack: Vec::new(),
+             call_stack: Vec::new(),
+             status: RuntimeStatus::Running { pc: entry_pc },
+@@ -1466,6 +1482,7 @@ impl ScriptRuntime {
+             run_pipeline: RunPipelineState::default(),
+             work_process_attached: false,
+             access_updates: BTreeMap::new(),
++            favoice: favoice::FavoiceState::default(),
+             action_state: ActionSubsystemState::default(),
+             action_audio_requests: Vec::new(),
+             effect_system: PalEffectSystem::new(),
+@@ -1760,7 +1777,7 @@ impl ScriptRuntime {
+ 
+     pub fn load_portable_system_data(&mut self, root: &Path) {
+         let path = portable_system_data_path(root);
+-        let Ok(text) = std::fs::read_to_string(&path) else {
++        let Ok(text) = crate::host_fs::read_to_string(&path) else {
+             return;
+         };
+         for line in text.lines() {
+@@ -1838,10 +1855,10 @@ impl ScriptRuntime {
+     fn write_portable_system_mem(&self, root: &Path) -> std::io::Result<PathBuf> {
+         let path = portable_system_mem_path(root);
+         if let Some(parent) = path.parent() {
+-            std::fs::create_dir_all(parent)?;
++            crate::host_fs::create_dir_all(parent)?;
+         }
+         let bytes = encode_portable_system_mem(&self.system_mem);
+-        std::fs::write(&path, bytes)?;
++        crate::host_fs::write(&path, &bytes)?;
+         log::debug!(
+             "[trace-save] wrote portable system mem {} ({} words)",
+             path.display(),
+@@ -1853,10 +1870,10 @@ impl ScriptRuntime {
+     fn write_portable_read_lines(&self, root: &Path) -> std::io::Result<PathBuf> {
+         let path = portable_read_lines_path(root);
+         if let Some(parent) = path.parent() {
+-            std::fs::create_dir_all(parent)?;
++            crate::host_fs::create_dir_all(parent)?;
+         }
+         let bytes = encode_portable_read_lines(&self.read_text_ids);
+-        std::fs::write(&path, bytes)?;
++        crate::host_fs::write(&path, &bytes)?;
+         log::debug!(
+             "[trace-save] wrote portable read lines {} ({} ids)",
+             path.display(),
+@@ -1891,7 +1908,7 @@ impl ScriptRuntime {
+     fn write_portable_system_data(&self, root: &Path) -> std::io::Result<PathBuf> {
+         let path = portable_system_data_path(root);
+         if let Some(parent) = path.parent() {
+-            std::fs::create_dir_all(parent)?;
++            crate::host_fs::create_dir_all(parent)?;
+         }
+         let mut text = format!(
+             "master_volume_percent={}\nmaster_muted={}\nbgm_volume_percent={}\nbgm_muted={}\nvoice_volume_percent={}\nvoice_muted={}\ntext_skip_enabled={}\ntext_auto_enabled={}\ntext_speed_percent={}\nauto_speed_percent={}\nskip_gate={}\n",
+@@ -1916,7 +1933,7 @@ impl ScriptRuntime {
+         for (slot, enabled) in &self.voice_ex_enabled {
+             text.push_str(&format!("voice_ex_enabled_{slot}={}\n", i32::from(*enabled)));
+         }
+-        std::fs::write(&path, text)?;
++        crate::host_fs::write(&path, text.as_bytes())?;
+         log::debug!("[trace-save] wrote portable system data {}", path.display());
+         Ok(path)
+     }
+@@ -2111,6 +2128,45 @@ impl ScriptRuntime {
+             && matches!(self.status, RuntimeStatus::WaitClick { .. })
+     }
+ 
++    /// True when a clicked button queued a gosub while the script parks on a
++    /// per-frame poll instead of an ADV click wait.
++    ///
++    /// Titles that drive their menus from a `wait frame` loop (this game's
++    /// TITLE loop does) never reach `WaitClick`, so the queue would otherwise
++    /// be stranded and the menu click would be swallowed.
++    pub fn should_suspend_frame_wait_for_modal(&self) -> bool {
++        !self.pending_gosub_points.is_empty()
++            && matches!(self.status, RuntimeStatus::WaitFrame { .. })
++    }
++
++    /// Resume execution at `pc` from the host (e.g. a front-end menu that
++    /// stands in for a script menu this build cannot dispatch itself).
++    ///
++    /// The call frame is preserved so the script returns through its own
++    /// epilogue; only the parked wait is released.
++    pub fn jump_to_pc(&mut self, pc: u32) -> bool {
++        if self.call_stack.is_empty() && !matches!(self.status, RuntimeStatus::Running { .. }) {
++            return false;
++        }
++        self.wait_task_handle = None;
++        self.wait_task_kind = None;
++        self.status = RuntimeStatus::Running { pc };
++        log::debug!("[trace-wait] host jump_to_pc pc=0x{pc:08X}");
++        true
++    }
++
++    /// Drops the frame wait and lets the queued button gosub run now. The
++    /// script re-issues its frame wait when the menu returns.
++    pub fn suspend_frame_wait_for_modal(&mut self) {
++        let RuntimeStatus::WaitFrame { pc } = self.status else {
++            return;
++        };
++        self.wait_task_handle = None;
++        self.wait_task_kind = None;
++        self.status = RuntimeStatus::Running { pc };
++        log::debug!("[trace-wait] suspend_frame_wait_for_modal pc=0x{pc:08X}");
++    }
++
+     /// Parks the current ADV click wait and lets the queued modal gosub run.
+     /// When the gosub returns, `take_modal_wait_repark` re-parks the wait at
+     /// the same PC so the line and its click mark survive the menu round trip.
+@@ -2372,6 +2428,7 @@ impl ScriptRuntime {
+         mut resource_manager: Option<&mut ResourceManager>,
+         sprites: &mut SpriteSystem,
+     ) {
++        if DISABLE_TEXT_SPRITE { return; }
+         if !self.text_state.initialized {
+             if let Some(handle) = self.text_state.sprite.take() {
+                 let _ = sprites.release(handle);
+@@ -2548,12 +2605,26 @@ impl ScriptRuntime {
+         );
+         self.capture_tips_layout(body, &lines);
+         self.apply_tips_colors(body, &full_lines, &lines, text_width, text_height, &mut text_rgba);
++        log::debug!(
++            "[trace-text] raster {}x{} panel {}x{} chars={}",
++            text_width,
++            text_height,
++            panel_text_width,
++            panel_text_height,
++            full_text.chars().count()
++        );
+         let full_char_count = lines.iter().map(|line| line.char_count).sum();
+         if let Some(manager) = resource_manager.as_mut() {
+             self.ensure_wait_mark_sheet(manager);
+         }
+         let base_image =
+-            self.load_text_base_image(assets, nls, resource_manager, self.text_state.base);
++            match self.load_text_base_image(assets, nls, resource_manager, self.text_state.base) {
++                Ok(image) => image,
++                Err(_) => {
++                    self.text_state.dirty = true;
++                    return;
++                }
++            };
+         let base_width = base_image.as_ref().map(|image| image.width).unwrap_or(0);
+         let has_base_image = base_image.is_some();
+         let (logical_width, _) = self.logical_size();
+@@ -3029,9 +3100,12 @@ impl ScriptRuntime {
+         self.sync_adv_button_chrome_visibility(sprites);
+ 
+         let [left, top, right, bottom] = self.history_state.rect;
+-        let width = (right - left).max(1) as u32;
+-        let height = (bottom - top).max(1) as u32;
+-        let mut rgba = vec![0_u8; (width * height * 4) as usize];
++        // A mis-parsed SYSTEM.INI rect can request an impossible surface; clamp
++        // to the largest window this engine targets instead of aborting.
++        let width = (right - left).clamp(1, 4096) as u32;
++        let height = (bottom - top).clamp(1, 4096) as u32;
++        log::info!("[trace-text] history rect={:?} surface={}x{}", self.history_state.rect, width, height);
++        let mut rgba = vec![0_u8; rgba_bytes(width, height)];
+ 
+         let saved_size = self.font_state.font_size();
+         let saved_color = self.font_state.color();
+@@ -3276,34 +3350,34 @@ impl ScriptRuntime {
+         nls: Nls,
+         resource_manager: Option<&mut ResourceManager>,
+         base_value: i32,
+-    ) -> Option<DecodedImage> {
++    ) -> Result<Option<DecodedImage>, ImagePending> {
+         if base_value == 0 || base_value == 0x0FFF_FFFF {
+             self.text_state.base_image_value = base_value;
+             self.text_state.base_image = None;
+-            return None;
++            return Ok(None);
+         }
+         if self.text_state.base_image_value == base_value {
+             if let Some(image) = self.text_state.base_image.as_ref() {
+-                return Some(image.clone());
++                return Ok(Some(image.clone()));
+             }
+         }
+         self.text_state.base_image_value = base_value;
+         self.text_state.base_image = None;
+         let Some(name) = self.resolve_resource_string(base_value, assets, nls) else {
+             log::debug!("[trace-text] text_set_base unresolved value={base_value}");
+-            return None;
++            return Ok(None);
+         };
+         if name.is_empty() {
+-            return None;
++            return Ok(None);
+         }
+         let Some(resource_manager) = resource_manager else {
+-            return None;
++            return Ok(None);
+         };
+         let asset = match open_resource_variant(resource_manager, &name, IMAGE_EXTENSIONS) {
+             Ok(asset) => asset,
+             Err(err) => {
+                 log::debug!("[trace-text] text_set_base name={name:?} image open failed: {err}");
+-                return None;
++                return Ok(None);
+             }
+         };
+         match decode_asset_image(resource_manager, &asset) {
+@@ -3315,14 +3389,18 @@ impl ScriptRuntime {
+                     decoded.height
+                 );
+                 self.text_state.base_image = Some(decoded.clone());
+-                Some(decoded)
++                Ok(Some(decoded))
++            }
++            Err(err) if is_image_pending(&err) => {
++                // 宿主还在解这张底图：本帧不建缓存，调用方留 dirty 下一帧重试。
++                Err(ImagePending)
+             }
+             Err(err) => {
+                 log::debug!(
+                     "[trace-text] text_set_base name={name:?} asset={:?} decode failed: {err}",
+                     asset.name
+                 );
+-                None
++                Ok(None)
+             }
+         }
+     }
+@@ -3944,6 +4022,14 @@ impl ScriptRuntime {
+                     frame_events: Vec::new(),
+                 });
+             }
++            // A menu button was clicked while the script polls frames: drop the
++            // frame wait so the queued gosub is injected instead of stranded.
++            RuntimeStatus::WaitFrame { .. } if !self.pending_gosub_points.is_empty() => {
++                self.wait_task_handle = None;
++                self.wait_task_kind = None;
++                self.status = RuntimeStatus::Running { pc: self.pc };
++                log::debug!("[trace-wait] frame wait released for pending button gosub");
++            }
+             // Still waiting on a task; don't re-emit wait_request.
+             RuntimeStatus::WaitFrame { .. } | RuntimeStatus::WaitClick { .. } => {
+                 return Ok(RuntimeTick {
+@@ -4409,6 +4495,10 @@ impl ScriptRuntime {
+                 }
+                 // Check if there is a Rust handler; if not, null-handler semantics: write 0 to
+                 // dst and continue (matches original behavior for null-category dispatches).
++                // 图像解码可能是异步的：记录栈顶快照，Retry 时原样恢复再重跑本指令。
++                let stack_len = self.stack.len();
++                let stack_tail: Vec<i32> =
++                    self.stack[stack_len.saturating_sub(16)..].to_vec();
+                 let result = self.dispatch_extcall(
+                     category,
+                     index,
+@@ -4469,21 +4559,36 @@ impl ScriptRuntime {
+                     }
+                     ExtCallOutcome::Skip => {
+                         let name_str = name.unwrap_or("?");
+-                        let cleanup_count = registered_sig.map(|sig| sig.pop_count).or_else(|| lookup_sig(category, index)
++                        let cleanup_count = registered_sig
+                             .map(|sig| sig.pop_count)
+-                            .or_else(|| observed_pop_count(category, index)));
++                            .or_else(|| lookup_sig(category, index).map(|sig| sig.pop_count))
++                            .or_else(|| observed_pop_count(category, index))
++                            .or_else(|| {
++                                // No evidence table entry: fall back to the run of
++                                // pushes that the compiler emitted for this very
++                                // call site. Leaving them would corrupt the frame.
++                                let inferred = self.push_run.min(MAX_INFERRED_EXT_ARGS as u32);
++                                log::debug!(
++                                    "inferred ext_{category:04X}_{index:04X} argc={inferred} pc=0x{insn_pc:08X}"
++                                );
++                                Some(inferred as usize)
++                            });
++                        let mut dropped_args: Vec<i32> = Vec::new();
+                         if let Some(count) = cleanup_count {
+                             let dropped = self.pop_ext_args(count);
++                            dropped_args = dropped.clone();
+                             self.vm_trace(format_args!(
+                                 "  extcall skip cleanup argc={count} args={dropped:?}"
+                             ));
+                         }
+                         log::warn!(
+-                            "unimplemented extcall ext_{:04X}_{:04X}.{} pc=0x{:08X} -> 0",
++                            "unimplemented extcall ext_{:04X}_{:04X}.{} pc=0x{:08X} argc={} args={:?} -> 0",
+                             category,
+                             index,
+                             name_str,
+-                            insn_pc
++                            insn_pc,
++                            dropped_args.len(),
++                            dropped_args
+                         );
+                         if self.frame_events.len() < MAX_FRAME_EVENTS {
+                             self.frame_events.push(FrameEvent::ExtCallSkipped {
+@@ -4517,6 +4622,21 @@ impl ScriptRuntime {
+                         };
+                         return Ok(StepResult::Blocked);
+                     }
++                    ExtCallOutcome::Retry => {
++                        // 宿主还没解完图：把参数放回栈顶、pc 退回本指令，
++                        // 等一帧后重跑同一次调用（解码是幂等的，缓存命中后即成功）。
++                        self.stack.truncate(stack_len);
++                        self.stack.extend_from_slice(&stack_tail);
++                        self.pc = insn_pc;
++                        self.status = RuntimeStatus::WaitFrame { pc: insn_pc };
++                        if self.frame_events.len() < MAX_FRAME_EVENTS {
++                            self.frame_events.push(FrameEvent::WaitEmitted {
++                                pc: insn_pc,
++                                kind: WaitRequest::Frame(1),
++                            });
++                        }
++                        return Ok(StepResult::BlockedWithWait(WaitRequest::Frame(1)));
++                    }
+                 }
+             }
+             25 => {
+@@ -4548,6 +4668,7 @@ impl ScriptRuntime {
+                     .stack
+                     .pop()
+                     .ok_or(RuntimeError::StackUnderflow { pc: insn_pc })?;
++                self.push_run = 0;
+                 self.vm_trace(format_args!(
+                     "  op pop dst={dst} value={value} stack_len={}",
+                     self.stack.len()
+@@ -4790,6 +4911,14 @@ impl ScriptRuntime {
+             OperandKind::StackSlot => self.write_stack_slot(operand.lo as usize, value),
+             // kind 0x9: argument_base scalar.
+             OperandKind::ArgumentBase => {
++                if value >= 0x0010_0000 {
++                    log::debug!(
++                        "[trace-vm] argument_base <- {value} (0x{value:08X}) pc=0x{:08X} \
++                         stack_len={}",
++                        self.pc,
++                        self.stack.len()
++                    );
++                }
+                 self.argument_base = value;
+                 Ok(())
+             }
+@@ -4836,6 +4965,17 @@ impl ScriptRuntime {
+                 // frames legitimately address past the default size.  Grow like
+                 // write_temp_mem_absolute instead of dropping the write.
+                 if idx >= self.temp_mem.len() {
++                    if idx > TEMP_MEM_GROWTH_LIMIT {
++                        log::warn!(
++                            "[trace-vm] temp_mem write out of bank: idx={idx} bank={bank} \
++                             argument_base={} var={var_val} pc=0x{:08X} len={} \
++                             -- ignoring like the native fixed bank",
++                            self.argument_base,
++                            self.pc,
++                            self.temp_mem.len()
++                        );
++                        return Ok(());
++                    }
+                     self.temp_mem.resize(idx + 1, 0);
+                 }
+                 self.temp_mem[idx] = value;
+@@ -5002,6 +5142,7 @@ impl ScriptRuntime {
+             });
+         }
+         self.stack.push(value);
++        self.push_run = self.push_run.saturating_add(1);
+         self.vm_trace(format_args!(
+             "  stack_push value={value} stack_len={}",
+             self.stack.len()
+@@ -5028,6 +5169,7 @@ impl ScriptRuntime {
+             let Some(value) = self.stack.pop() else {
+                 return Err(RuntimeError::StackUnderflow { pc });
+             };
++            self.push_run = 0;
+             packed.push(value);
+         }
+         let new_arg_top = self.argument_stack.len() + packed.len();
+@@ -5102,6 +5244,9 @@ impl ScriptRuntime {
+         // Script metadata distinguishes the three audited releases; it is not
+         // a universal PAL version detector for unknown games.
+         self.set_font_profile(assets.registered_softpal, assets.text_dat_multilingual);
++        // 汉化补丁把正文换成了自定义字形，PAL 位图字体对这些码位没有有效度量，
++        // 会算出天文数字的画布尺寸。统一走 TrueType 回退面。
++        self.font_state.set_bitmap_text_enabled(false);
+         let nls = resource_manager.as_ref().map(|manager| manager.nls()).unwrap_or(Nls::ShiftJis);
+         if let Some(sprites) = sprites.as_deref_mut() {
+             sprites.set_registered_profile(assets.registered_softpal);
+@@ -5587,6 +5732,14 @@ impl ScriptRuntime {
+                 38 => self.ext_write_private_profile_int(assets, nls, resource_manager),
+                 39 => self.ext_write_private_profile_string(assets, nls, resource_manager),
+                 40 => self.ext_access_clear(),
++                // Favorite-voice collection (FAVOICE). Recovered from every
++                // call site in this game's SCRIPT.SRC; see FavoiceState.
++                50 => self.ext_favoice_save_folder(),
++                59 => self.ext_favoice_strcat(assets, nls),
++                60 => self.ext_favoice_set_file(assets, nls),
++                64 => self.ext_favoice_load(),
++                65 => self.ext_favoice_save(),
++                79 => self.ext_favoice_set_limit(),
+                 // Later SoftPAL scripts use this zero-argument clock query in
+                 // their own elapsed-time loops. Return the same PAL clock that
+                 // drives wait_sync and renderer effects.
+@@ -7377,9 +7530,9 @@ impl ScriptRuntime {
+         let bytes = encode_original_save(&prefix, &snapshot_bytes);
+         let path = original_save_path(root, slot);
+         if let Some(parent) = path.parent() {
+-            std::fs::create_dir_all(parent)?;
++            crate::host_fs::create_dir_all(parent)?;
+         }
+-        std::fs::write(&path, bytes)?;
++        crate::host_fs::write(&path, &bytes)?;
+         Ok(path)
+     }
+ 
+@@ -7474,11 +7627,11 @@ impl ScriptRuntime {
+         let src_path = find_loose_save_file(manager.root(), &original_save_filename(src))
+             .unwrap_or_else(|| original_save_path(manager.root(), src));
+         let dest_path = original_save_path(manager.root(), dest);
+-        let copied = if src_path.is_file() {
++        let copied = if crate::host_fs::exists(&src_path) {
+             if let Some(parent) = dest_path.parent() {
+-                let _ = std::fs::create_dir_all(parent);
++                let _ = crate::host_fs::create_dir_all(parent);
+             }
+-            std::fs::copy(&src_path, &dest_path).is_ok()
++            crate::host_fs::copy(&src_path, &dest_path).is_ok()
+         } else {
+             false
+         };
+@@ -7522,6 +7675,9 @@ impl ScriptRuntime {
+         };
+         let decoded = match decode_asset_image(manager, &asset) {
+             Ok(decoded) => decoded,
++            Err(err) if is_image_pending(&err) => {
++                return ExtCallOutcome::Retry;
++            }
+             Err(err) => {
+                 log::warn!("[trace-save] load_thumbnail name={name:?} decode failed: {err}");
+                 return ExtCallOutcome::Value(1);
+@@ -7584,7 +7740,7 @@ impl ScriptRuntime {
+         self.save_state.last_slot = slot;
+         let from_file = resource_manager.as_ref().and_then(|manager| {
+             let path = find_loose_save_file(manager.root(), &original_save_filename(slot))?;
+-            let mut file = File::open(path).ok()?;
++            let mut file = crate::host_fs::open(&path).ok()?;
+             let mut header = [0_u8; 8];
+             file.read_exact(&mut header).ok()?;
+             Some(read_lock_dword(&header))
+@@ -7837,7 +7993,7 @@ impl ScriptRuntime {
+         };
+         let path = find_loose_save_file(manager.root(), &original_save_filename(slot))
+             .unwrap_or_else(|| original_save_path(manager.root(), slot));
+-        let deleted = path.is_file() && std::fs::remove_file(&path).is_ok();
++        let deleted = crate::host_fs::exists(&path) && crate::host_fs::remove(&path).is_ok();
+         if deleted {
+             self.save_state.snapshots.remove(&slot);
+         }
+@@ -8901,7 +9057,7 @@ impl ScriptRuntime {
+             // leaves the UI with missing slot panels.
+             let width = 288;
+             let height = 96;
+-            let mut pixels = vec![0u8; width as usize * height as usize * 4];
++            let mut pixels = vec![0u8; rgba_bytes(width, height)];
+             for px in pixels.chunks_exact_mut(4) {
+                 px.copy_from_slice(&[r, g, b, a]);
+             }
+@@ -8937,7 +9093,7 @@ impl ScriptRuntime {
+             // hit surface and applies the movement/alpha tween parsed from ANI.
+             let width = 288;
+             let height = 96;
+-            let pixels = vec![0u8; width as usize * height as usize * 4];
++            let pixels = vec![0u8; rgba_bytes(width, height)];
+             let surface = match SpriteSurface::rgba8(surface_id, 1, width, height, pixels) {
+                 Ok(surface) => surface,
+                 Err(err) => {
+@@ -8970,6 +9126,9 @@ impl ScriptRuntime {
+             };
+             let decoded = match decode_asset_image(resource_manager, &asset) {
+                 Ok(decoded) => decoded,
++                Err(err) if is_image_pending(&err) => {
++                    return ExtCallOutcome::Retry;
++                }
+                 Err(err) => {
+                     log::warn!(
+                             "[trace-button] btn_set group={group} index={index} asset={:?} decode failed: {err}",
+@@ -10269,6 +10428,7 @@ impl ScriptRuntime {
+         let loaded = registered_images::load_sprite_resource(resource_manager, &mut self.msprite_system, &name, assets.extended_softpal || assets.registered_softpal);
+         let (asset, decoded, movie) = match loaded {
+             Ok(asset) => asset,
++            Err(err) if is_image_pending(&err) => return ExtCallOutcome::Retry,
+             Err(err) => {
+                 if let Some((a, r, g, b)) = parse_solid_color_name_argb(&name) {
+                     return self.create_solid_sprite(
+@@ -10534,6 +10694,9 @@ impl ScriptRuntime {
+         };
+         let decoded = match decode_asset_image(resource_manager, &asset) {
+             Ok(decoded) => decoded,
++            Err(err) if is_image_pending(&err) => {
++                return ExtCallOutcome::Retry;
++            }
+             Err(err) => {
+                 log::warn!(
+                     "[trace-sprite] face_set face_id={face_id} slot={} asset={:?} decode failed: {err}",
+@@ -10718,7 +10881,7 @@ impl ScriptRuntime {
+             logical_width,
+             logical_height,
+         );
+-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
++        let mut pixels = vec![0u8; rgba_bytes(width, height)];
+         for px in pixels.chunks_exact_mut(4) {
+             px.copy_from_slice(&[r, g, b, a]);
+         }
+@@ -11936,6 +12099,9 @@ impl ScriptRuntime {
+         };
+         let decoded = match decode_asset_image(resource_manager, &asset) {
+             Ok(decoded) => decoded,
++            Err(err) if is_image_pending(&err) => {
++                return ExtCallOutcome::Retry;
++            }
+             Err(err) => {
+                 log::warn!("[trace-sprite] surface_image resource={name:?} decode failed: {err}");
+                 return ExtCallOutcome::Value(0);
+@@ -12026,6 +12192,9 @@ impl ScriptRuntime {
+         };
+         let decoded = match decode_asset_image(resource_manager, &asset) {
+             Ok(decoded) => decoded,
++            Err(err) if is_image_pending(&err) => {
++                return ExtCallOutcome::Retry;
++            }
+             Err(err) => {
+                 log::warn!(
+                     "[trace-sprite] sp_set_mask slot={slot} lane={lane} asset={:?} decode failed: {err}",
+@@ -12129,7 +12298,7 @@ impl ScriptRuntime {
+ 
+         let source = if let Some((a, r, g, b)) = parse_solid_color_name_argb(&name) {
+             let (logical_width, logical_height) = self.logical_size();
+-            let mut pixels = vec![0u8; logical_width as usize * logical_height as usize * 4];
++            let mut pixels = vec![0u8; rgba_bytes(logical_width, logical_height)];
+             for px in pixels.chunks_exact_mut(4) {
+                 px.copy_from_slice(&[r, g, b, a]);
+             }
+@@ -12160,6 +12329,9 @@ impl ScriptRuntime {
+             };
+             let decoded = match decode_asset_image(resource_manager, &asset) {
+                 Ok(decoded) => decoded,
++                Err(err) if is_image_pending(&err) => {
++                    return ExtCallOutcome::Retry;
++                }
+                 Err(err) => {
+                     log::warn!(
+                         "[trace-sprite] sp_set_motion_pos slot={slot} lane={lane} asset={:?} decode failed: {err}",
+@@ -12574,6 +12746,9 @@ impl ScriptRuntime {
+         };
+         let decoded = match decode_asset_image(resource_manager, &asset) {
+             Ok(decoded) => decoded,
++            Err(err) if is_image_pending(&err) => {
++                return ExtCallOutcome::Retry;
++            }
+             Err(err) => {
+                 log::warn!(
+                     "[trace-sprite] sp_set_transition slot={slot} asset={:?} decode failed: {err}",
+@@ -15027,6 +15202,8 @@ impl ScriptRuntime {
+                 formatted.push('%');
+                 continue;
+             }
++            // A malformed field width must not request a giant padded string.
++            let width = width.min(64);
+             let value = args.get(value_index).copied().unwrap_or_default();
+             value_index = value_index.saturating_add(1);
+             // Numeric conversions accept dynamic-string arguments the way the
+@@ -15484,6 +15661,9 @@ impl ScriptRuntime {
+                 args.push(value);
+             }
+         }
++        if available != 0 {
++            self.push_run = 0;
++        }
+         self.vm_trace(format_args!(
+             "  ext_args requested={count} available={available} popped={args:?} stack_len={}",
+             self.stack.len()
+@@ -15492,22 +15672,68 @@ impl ScriptRuntime {
+     }
+ 
+     fn resolve_script_string(&self, value: i32, assets: &CoreAssets, nls: Nls) -> Option<String> {
++        // Guard against a mis-sliced record turning into a screen-sized blob.
++        self.resolve_script_string_raw(value, assets, nls).map(|mut text| {
++            // AI-translation releases ship their own substitution table in
++            // `uif_config.json`; it takes precedence. Otherwise the localized
++            // release's glyph-tunnel restore applies, and only when the text
++            // density probe confirms it is that release.
++            if let Some(map) = &assets.uif_substitution {
++                text = map.restore(&text).into_owned();
++            } else if assets.text_tunnel {
++                text = crate::text_tunnel::restore_tunnel_text(&text).into_owned();
++            }
++            log::debug!("[trace-text-resolve] id={value} len={} text={:?}", text.len(), text.chars().take(32).collect::<String>());
++            if text.len() > 4096 {
++                text.chars().take(1024).collect()
++            } else {
++                text
++            }
++        })
++    }
++
++    fn resolve_script_string_raw(&self, value: i32, assets: &CoreAssets, nls: Nls) -> Option<String> {
+         if value == 0x0FFF_FFFF {
+             return Some(String::new());
+         }
+         if let Some(index) = dynamic_string_index(value) {
+             return self.dynamic_strings.get(index).cloned();
+         }
+-        let offset = value.try_into().ok()?;
+-        read_text_record_string(
++        let offset: usize = value.try_into().ok()?;
++        let text_nls = assets.text_dat_nls(nls);
++        let direct = read_text_record_string(
+             &assets.text_dat.bytes,
+             offset,
+-            nls,
++            text_nls,
+             assets.text_dat_multilingual,
+         )
+         .map(|text| select_text_field(text, self.text_lang, assets.text_dat_multilingual))
+-        .or_else(|| read_c_string(&assets.text_dat.bytes, offset, nls))
+-        .or_else(|| read_c_string(&assets.file_dat.bytes, offset, nls))
++        .filter(|text| !text.trim().is_empty())
++        .or_else(|| {
++            read_c_string(&assets.text_dat.bytes, offset, text_nls)
++                .filter(|text| !text.trim().is_empty())
++        });
++        if let Some(text) = direct {
++            return Some(text);
++        }
++        // Releases whose text calls carry a record id instead of a byte offset
++        // (this build does) resolve through the indexed table.
++        if let Ok(id) = u32::try_from(value) {
++            if let Some(&record_offset) = assets.text_id_offsets.get(&id) {
++                if let Some(text) = read_text_record_string(
++                    &assets.text_dat.bytes,
++                    record_offset,
++                    text_nls,
++                    assets.text_dat_multilingual,
++                ) {
++                    let text = select_text_field(text, self.text_lang, assets.text_dat_multilingual);
++                    if !text.trim().is_empty() {
++                        return Some(text);
++                    }
++                }
++            }
++        }
++        read_c_string(&assets.file_dat.bytes, offset, nls)
+     }
+ 
+     fn resolve_resource_string(&self, value: i32, assets: &CoreAssets, nls: Nls) -> Option<String> {
+@@ -16314,6 +16540,11 @@ fn decode_asset_image(
+     decode_image_with_resolver(&asset.bytes, &mut resolver)
+ }
+ 
++/// 宿主原生解码还没出结果（不是失败）：调用点应回卷重试，而不是当成坏图跳过。
++fn is_image_pending(err: &anyhow::Error) -> bool {
++    err.downcast_ref::<ImagePending>().is_some()
++}
++
+ fn is_resource_clear_sentinel(name: &str) -> bool {
+     name == "#"
+ }
+@@ -16386,24 +16617,46 @@ fn find_loose_save_file(root: &Path, filename: &str) -> Option<PathBuf> {
+         root.join("patch").join("save").join(filename),
+         pal_asset::vfs::save_directory(root).join(filename),
+     ];
+-    candidates.into_iter().find(|path| path.is_file())
++    candidates.into_iter().find(|path| crate::host_fs::exists(path))
+ }
+ 
+ fn write_save_lock_dword(path: &Path, value: i32) -> std::io::Result<()> {
+-    let mut file = std::fs::OpenOptions::new()
+-        .read(true)
+-        .write(true)
+-        .open(path)?;
+-    let mut header = [0_u8; 8];
+-    file.read_exact(&mut header)?;
+-    if &header == b"SENARSAV" {
+-        return Err(std::io::Error::new(
+-            std::io::ErrorKind::InvalidData,
+-            "portable-only save has no lock dword",
+-        ));
++    // The browser store has no in-place handles: read, patch, write back.
++    #[cfg(target_arch = "wasm32")]
++    {
++        let mut bytes = crate::host_fs::read(path)?;
++        if bytes.len() < 8 {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "save header too short",
++            ));
++        }
++        if &bytes[..8] == b"SENARSAV" {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "portable-only save has no lock dword",
++            ));
++        }
++        bytes[..4].copy_from_slice(&value.to_le_bytes());
++        return crate::host_fs::write(path, &bytes);
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let mut file = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(path)?;
++        let mut header = [0_u8; 8];
++        file.read_exact(&mut header)?;
++        if &header == b"SENARSAV" {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "portable-only save has no lock dword",
++            ));
++        }
++        file.seek(SeekFrom::Start(0))?;
++        file.write_all(&value.to_le_bytes())
+     }
+-    file.seek(SeekFrom::Start(0))?;
+-    file.write_all(&value.to_le_bytes())
+ }
+ 
+ fn portable_save_dir(root: &Path) -> PathBuf {
+@@ -16630,19 +16883,19 @@ fn write_runtime_save_snapshot(
+ ) -> std::io::Result<PathBuf> {
+     let path = original_save_path(root, slot);
+     if let Some(parent) = path.parent() {
+-        std::fs::create_dir_all(parent)?;
++        crate::host_fs::create_dir_all(parent)?;
+     }
+     let (width, height) = (DEFAULT_THUMB_WIDTH, DEFAULT_THUMB_HEIGHT);
+     let prefix = OriginalSavePrefix::empty(width, height);
+     let snapshot_bytes = encode_runtime_save_snapshot(snapshot)?;
+-    std::fs::write(&path, encode_original_save(&prefix, &snapshot_bytes))?;
++    crate::host_fs::write(&path, &encode_original_save(&prefix, &snapshot_bytes))?;
+     Ok(path)
+ }
+ 
+ fn read_original_save_prefix(root: &Path, slot: i32) -> std::io::Result<OriginalSavePrefix> {
+     let path = find_loose_save_file(root, &original_save_filename(slot))
+         .unwrap_or_else(|| original_save_path(root, slot));
+-    let mut file = File::open(path)?;
++    let mut file = crate::host_fs::open(&path)?;
+     let mut header = [0_u8; HEADER_BEFORE_PIXELS];
+     file.read_exact(&mut header)?;
+     let prefix_len = original_prefix_len(&header).ok_or_else(|| {
+@@ -16679,7 +16932,7 @@ fn read_runtime_save_snapshot(root: &Path, slot: i32) -> std::io::Result<Runtime
+ }
+ 
+ fn read_snapshot_file(path: &Path) -> std::io::Result<RuntimeSaveSnapshot> {
+-    let mut file = File::open(path)?;
++    let mut file = crate::host_fs::open(&path)?;
+     let mut magic = [0_u8; 8];
+     file.read_exact(&mut magic)?;
+     if &magic == b"SENARSAV" {
+@@ -17565,7 +17818,7 @@ fn rasterize_text_block_with_layout(
+     let line_gap = (u32::from(font.font_size()).max(12) / 4).max(4);
+     let width = width.max(1);
+     let height = height.max(1);
+-    let mut rgba = vec![0_u8; (width * height * 4) as usize];
++    let mut rgba = vec![0_u8; rgba_bytes(width, height)];
+     let mut y = 0_u32;
+     let mut char_start = 0_usize;
+     let mut layouts = Vec::with_capacity(lines.len());
+@@ -17659,7 +17912,7 @@ fn adv_text_base_panel(
+     } else {
+         let width = panel_text_width.saturating_add(pad_x * 2).max(min_width);
+         let height = panel_text_height.saturating_add(pad_y * 2).max(min_height);
+-        let mut rgba = vec![0_u8; (width * height * 4) as usize];
++        let mut rgba = vec![0_u8; rgba_bytes(width, height)];
+         let alpha = if window_alpha > 0 {
+             window_alpha.clamp(0, 255) as u8
+         } else {
+@@ -17803,7 +18056,7 @@ fn wait_mark_frame(sheet: &DecodedImage, frame: u32, color: [u8; 4]) -> (u32, u3
+     };
+     let cell_w = (sheet.width / frames).max(1);
+     let frame = frame % frames;
+-    let mut rgba = vec![0u8; cell_w as usize * cell_h as usize * 4];
++    let mut rgba = vec![0u8; rgba_bytes(cell_w, cell_h)];
+     for y in 0..cell_h.min(sheet.height) {
+         for x in 0..cell_w {
+             let sx = frame * cell_w + x;
+@@ -17830,7 +18083,7 @@ fn wait_mark_frame(sheet: &DecodedImage, frame: u32, color: [u8; 4]) -> (u32, u3
+ 
+ fn fallback_wait_mark(color: [u8; 4]) -> (u32, u32, Vec<u8>) {
+     let size = 14u32;
+-    let mut rgba = vec![0u8; (size * size * 4) as usize];
++    let mut rgba = vec![0u8; rgba_bytes(size, size)];
+     for y in 0..size {
+         let half = y / 2;
+         for x in (size / 2 - half)..(size / 2 + half) {
+@@ -17958,8 +18211,22 @@ fn game_font_faces(root: Option<&Path>, font_file: Option<&Path>) -> Vec<PathBuf
+     let Some(root) = root else {
+         return Vec::new();
+     };
++    // wasm32 has no std::fs; the browser host exposes the directory listing.
++    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
++    {
++        let mut candidates: Vec<PathBuf> = crate::wasm_entry::list_dir("fonts")
++            .into_iter()
++            .filter(|name| name.to_ascii_lowercase().ends_with(".ttf"))
++            .map(|name| root.join("fonts").join(name))
++            .filter(|path| pal_asset::vfs::is_file(path))
++            .collect();
++        candidates.sort();
++        return candidates;
++    }
++    #[allow(unreachable_code)]
+     #[cfg(any(feature = "nfs", feature = "smb"))]
+     use game_network::fs as font_fs;
++    #[allow(unreachable_code)]
+     #[cfg(not(any(feature = "nfs", feature = "smb")))]
+     use std::fs as font_fs;
+     let mut candidates: Vec<PathBuf> = font_fs::read_dir(root.join("fonts"))
+@@ -18049,6 +18316,27 @@ fn text_pool_record_id(text_value: i32, assets: &CoreAssets) -> Option<u32> {
+     Some(u32::from_le_bytes(bytes.try_into().ok()?))
+ }
+ 
++/// Ceiling for the argument count inferred from a run of pushes.
++const MAX_INFERRED_EXT_ARGS: usize = 32;
++
++/// Upper bound for growing the flat work bank on demand.
++///
++/// A real frame reaches a few thousand words. Anything past this is a corrupt
++/// index (typically a dynamic-string handle, whose base is 0x1000_0000, leaking
++/// into an address) and must not resize the bank by hundreds of megabytes.
++const TEMP_MEM_GROWTH_LIMIT: usize = 1 << 20;
++
++/// 临时诊断开关：跳过文本框绘制，用于隔离崩溃点。
++const DISABLE_TEXT_SPRITE: bool = false;
++
++/// Byte length of an RGBA surface, clamped so a bad header cannot request an
++/// allocation larger than the wasm32 address space.
++fn rgba_bytes(width: u32, height: u32) -> usize {
++    let w = width.clamp(1, 8192) as u64;
++    let h = height.clamp(1, 8192) as u64;
++    (w * h * 4) as usize
++}
++
+ fn read_c_string(bytes: &[u8], offset: usize, nls: Nls) -> Option<String> {
+     if offset >= bytes.len() {
+         return None;
+@@ -19114,6 +19402,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+             point_table: points.clone(),
+             graphic_index: None,
+         };
+@@ -19296,6 +19588,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
++            text_tunnel: false,
++            uif_substitution: None,
+             point_table: points.clone(),
+             graphic_index: None,
+         };
+@@ -20495,6 +20791,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
++            text_tunnel: false,
++            uif_substitution: None,
+             point_table: PointTable::parse(&[]).expect("empty Point.dat should parse"),
+             graphic_index: None,
+         };
+diff --git a/crates/pal-vm/src/runtime/bgv.rs b/crates/pal-vm/src/runtime/bgv.rs
+index 10f8731..d65aa84 100644
+--- a/crates/pal-vm/src/runtime/bgv.rs
++++ b/crates/pal-vm/src/runtime/bgv.rs
+@@ -43,6 +43,10 @@ mod tests {
+                 extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+                 point_table: points.clone(),
+                 graphic_index: None,
+             },
+diff --git a/crates/pal-vm/src/runtime/buttons.rs b/crates/pal-vm/src/runtime/buttons.rs
+index 936fdbc..f7c2812 100644
+--- a/crates/pal-vm/src/runtime/buttons.rs
++++ b/crates/pal-vm/src/runtime/buttons.rs
+@@ -94,6 +94,11 @@ impl ScriptRuntime {
+             }
+         }
+         let Some(&first) = targets.first() else { return false; };
++        log::debug!(
++            "[trace-button] inject callback target=0x{first:08X} from_pc=0x{:08X} queued={}",
++            self.pc,
++            targets.len()
++        );
+         self.call_stack.push(self.pc);
+         // Return from a hover-leave handler enters the queued click handler
+         // before executing any instruction of the interrupted script.
+diff --git a/crates/pal-vm/src/runtime/favoice.rs b/crates/pal-vm/src/runtime/favoice.rs
+new file mode 100644
+index 0000000..157ad50
+--- /dev/null
++++ b/crates/pal-vm/src/runtime/favoice.rs
+@@ -0,0 +1,341 @@
++//! Favorite-voice ("FAVOICE") collection — category 18 indexes 0x32..0x4F.
++//!
++//! The handlers are recovered *exactly* from an unpacked build of the game
++//! executable (`tenmao_try2.exe`, shipped alongside the localized release; the
++//! shipping `tenmao.exe` is wrapped in Enigma Protector).
++//!
++//! Category 18 handler table @ `0x4D8B20`, entries used by this title:
++//!
++//! | extcall | handler | native behaviour |
++//! |---------|---------|------------------|
++//! | `18:32` | `sub_426160` | `Get Save Folder`: copy the PAL save directory into a dynamic-string buffer |
++//! | `18:59` | `sub_427CD0` | `strcat`: append a resolved string to a dynamic-string buffer |
++//! | `18:60` | `sub_420DE0` | adopt the buffer as the FAVOICE data file (`byte_6DB194`), then clear the table |
++//! | `18:40` | `sub_421970` | `favload`: read the file and return the record count, 0 on failure |
++//! | `18:41` | `sub_421A00` | `favsave`: rewrite the file, returns 1/0 |
++//! | `18:4F` | `sub_427F30` | store `FAV_MAX` into `dword_6E0194` |
++//!
++//! Data file format (from `sub_420A40` / `sub_420BA0`):
++//!
++//! ```text
++//! %06d,%1d,"<name>","<text>","<voice>"\r\n
++//! ```
++//!
++//! One record per line, at most 1024 records. `18:40` returns -1 internally
++//! when the path is empty or the file cannot be opened, but the wrapper folds
++//! any non-positive result into 0, so the script sees "0 = no favourites".
++//! `18:41` writes every record back with `%06d` zero padding.
++
++use std::path::Path;
++
++use pal_asset::Nls;
++
++use super::{is_dynamic_string_handle, CoreAssets, ExtCallOutcome, ScriptRuntime};
++use crate::host_fs;
++
++/// PAL save directory as seen by the script. The native build uses an absolute
++/// Windows path; the browser port keeps the same relative layout as the rest of
++/// the save code.
++const SAVE_DIR: &str = "save";
++
++const MAX_ENTRIES: usize = 1024;
++
++/// One favourite-voice record.
++#[derive(Debug, Default, Clone)]
++pub(super) struct FavEntry {
++    pub(super) id: i32,
++    pub(super) flag: i32,
++    pub(super) name: String,
++    pub(super) text: String,
++    pub(super) voice: String,
++}
++
++#[derive(Debug, Default)]
++pub(super) struct FavoiceState {
++    /// `FAV_MAX` (18:4F).
++    pub(super) limit: i32,
++    /// Records parsed from the data file.
++    pub(super) entries: Vec<FavEntry>,
++    /// Current data file path (native `byte_6DB194`).
++    pub(super) file: String,
++}
++
++impl ScriptRuntime {
++    /// `18:32` — copy the save directory into the dynamic-string argument.
++    /// Native returns 1 when the argument is a string handle, 0 otherwise.
++    pub(super) fn ext_favoice_save_folder(&mut self) -> ExtCallOutcome {
++        let args = self.pop_ext_args(1);
++        let Some(&dst) = args.first() else {
++            return ExtCallOutcome::Block;
++        };
++        if is_dynamic_string_handle(dst) {
++            self.replace_dynamic_string(dst, SAVE_DIR.to_owned());
++            log::debug!("[trace-favoice] get_save_folder -> {SAVE_DIR:?}");
++            ExtCallOutcome::Value(1)
++        } else {
++            log::debug!("[trace-favoice] get_save_folder: dst {dst} is not a string handle");
++            ExtCallOutcome::Value(0)
++        }
++    }
++
++    /// `18:59` — `strcat`: append the resolved source to the destination
++    /// dynamic-string buffer.
++    pub(super) fn ext_favoice_strcat(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
++        let args = self.pop_ext_args(2);
++        if args.len() != 2 {
++            return ExtCallOutcome::Block;
++        }
++        let dst = args[0];
++        let src = self
++            .resolve_script_string(args[1], assets, nls)
++            .unwrap_or_default();
++        if is_dynamic_string_handle(dst) {
++            let current = self
++                .resolve_script_string(dst, assets, nls)
++                .unwrap_or_default();
++            let joined = format!("{current}{src}");
++            self.replace_dynamic_string(dst, joined.clone());
++            log::debug!(
++                "[trace-favoice] strcat dst={dst} src={:?} -> {:?}",
++                src.chars().take(48).collect::<String>(),
++                joined.chars().take(96).collect::<String>()
++            );
++        } else {
++            log::debug!("[trace-favoice] strcat: dst {dst} is not a string handle");
++        }
++        ExtCallOutcome::Value(1)
++    }
++
++    /// `18:60` — adopt the assembled buffer as the FAVOICE data file and drop
++    /// the parsed table. Native also accepts `-1` ("no file").
++    pub(super) fn ext_favoice_set_file(&mut self, assets: &CoreAssets, nls: Nls) -> ExtCallOutcome {
++        let args = self.pop_ext_args(1);
++        let Some(&value) = args.first() else {
++            return ExtCallOutcome::Block;
++        };
++        self.favoice.entries.clear();
++        if value == -1 {
++            self.favoice.file.clear();
++            log::debug!("[trace-favoice] set_file <none>");
++            return ExtCallOutcome::Value(1);
++        }
++        let path = self
++            .resolve_script_string(value, assets, nls)
++            .unwrap_or_default();
++        log::debug!("[trace-favoice] set_file {path:?}");
++        self.favoice.file = path;
++        ExtCallOutcome::Value(1)
++    }
++
++    /// `18:40` — `favload`: parse the data file and return the record count.
++    /// Any failure (missing file, empty path) reports 0, matching the native
++    /// wrapper which folds -1 into 0.
++    pub(super) fn ext_favoice_load(&mut self) -> ExtCallOutcome {
++        self.favoice.entries.clear();
++        if self.favoice.file.is_empty() {
++            log::debug!("[trace-favoice] load: no file");
++            return ExtCallOutcome::Value(0);
++        }
++        let path = normalize_save_path(&self.favoice.file);
++        let Ok(bytes) = host_fs::read(Path::new(&path)) else {
++            log::debug!("[trace-favoice] load {path:?}: missing");
++            return ExtCallOutcome::Value(0);
++        };
++        let text = String::from_utf8_lossy(&bytes);
++        self.favoice.entries = parse_entries(&text);
++        log::debug!(
++            "[trace-favoice] load {path:?}: {} entries",
++            self.favoice.entries.len()
++        );
++        ExtCallOutcome::Value(self.favoice.entries.len() as i32)
++    }
++
++    /// `18:41` — `favsave`: rewrite the data file with the current table.
++    pub(super) fn ext_favoice_save(&mut self) -> ExtCallOutcome {
++        if self.favoice.file.is_empty() {
++            log::debug!("[trace-favoice] save: no file");
++            return ExtCallOutcome::Value(0);
++        }
++        let path = normalize_save_path(&self.favoice.file);
++        if let Some(parent) = Path::new(&path).parent() {
++            let _ = host_fs::create_dir_all(parent);
++        }
++        let body = serialize_entries(&self.favoice.entries);
++        match host_fs::write(Path::new(&path), body.as_bytes()) {
++            Ok(()) => {
++                log::debug!(
++                    "[trace-favoice] save {path:?}: {} entries, {} bytes",
++                    self.favoice.entries.len(),
++                    body.len()
++                );
++                ExtCallOutcome::Value(1)
++            }
++            Err(err) => {
++                log::debug!("[trace-favoice] save {path:?} failed: {err}");
++                ExtCallOutcome::Value(0)
++            }
++        }
++    }
++
++    /// `18:4F` — `FAV_MAX` into the limit word. Native stores it verbatim and
++    /// does not trim the current table.
++    pub(super) fn ext_favoice_set_limit(&mut self) -> ExtCallOutcome {
++        let args = self.pop_ext_args(1);
++        let Some(&limit) = args.first() else {
++            return ExtCallOutcome::Block;
++        };
++        self.favoice.limit = limit;
++        log::debug!("[trace-favoice] set_limit={limit}");
++        ExtCallOutcome::Value(1)
++    }
++}
++
++/// Native paths are Windows absolute paths; the browser store is a flat
++/// namespace, so keep only the relative tail and use forward slashes.
++fn normalize_save_path(path: &str) -> String {
++    let unified = path.replace('\\', "/");
++    let trimmed = unified.trim_start_matches('/');
++    let bytes = trimmed.as_bytes();
++    if bytes.len() >= 2 && bytes[1] == b':' {
++        return trimmed[2..].trim_start_matches('/').to_owned();
++    }
++    trimmed.to_owned()
++}
++
++/// Parse `%06d,%1d,"name","text","voice"` lines. Mirrors the native scanner:
++/// read the two numeric fields up to `,`, then three double-quoted strings.
++fn parse_entries(text: &str) -> Vec<FavEntry> {
++    let mut out = Vec::new();
++    for line in text.lines() {
++        if out.len() >= MAX_ENTRIES {
++            break;
++        }
++        if let Some(entry) = parse_line(line) {
++            out.push(entry);
++        }
++    }
++    out
++}
++
++fn parse_line(line: &str) -> Option<FavEntry> {
++    let bytes = line.as_bytes();
++    let mut i = 0usize;
++
++    let start = i;
++    while i < bytes.len() && bytes[i] != b',' {
++        i += 1;
++    }
++    if i >= bytes.len() {
++        return None;
++    }
++    let id: i32 = line[start..i].trim().parse().ok()?;
++    i += 1;
++
++    let start = i;
++    while i < bytes.len() && bytes[i] != b',' {
++        i += 1;
++    }
++    if i >= bytes.len() {
++        return None;
++    }
++    let flag: i32 = line[start..i].trim().parse().ok()?;
++    i += 1;
++
++    let mut fields = [String::new(), String::new(), String::new()];
++    for slot in fields.iter_mut() {
++        while i < bytes.len() && bytes[i] != b'"' {
++            i += 1;
++        }
++        if i >= bytes.len() {
++            return None;
++        }
++        i += 1;
++        let start = i;
++        while i < bytes.len() && bytes[i] != b'"' {
++            i += 1;
++        }
++        if i >= bytes.len() {
++            return None;
++        }
++        *slot = line[start..i].to_owned();
++        i += 1;
++    }
++
++    let [name, text_field, voice] = fields;
++    Some(FavEntry {
++        id,
++        flag,
++        name,
++        text: text_field,
++        voice,
++    })
++}
++
++fn serialize_entries(entries: &[FavEntry]) -> String {
++    let mut out = String::with_capacity(entries.len() * 96);
++    for entry in entries.iter().take(MAX_ENTRIES) {
++        out.push_str(&format!(
++            "{:06},{},\"{}\",\"{}\",\"{}\"\r\n",
++            entry.id, entry.flag, entry.name, entry.text, entry.voice
++        ));
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_native_record() {
++        let line = "000123,0,\"里奥斯\",\"「这支魔王军……」\",\"vo_0123\"";
++        let entry = parse_line(line).expect("parse");
++        assert_eq!(entry.id, 123);
++        assert_eq!(entry.flag, 0);
++        assert_eq!(entry.name, "里奥斯");
++        assert_eq!(entry.text, "「这支魔王军……」");
++        assert_eq!(entry.voice, "vo_0123");
++    }
++
++    #[test]
++    fn round_trips_records() {
++        let entries = vec![
++            FavEntry {
++                id: 7,
++                flag: 1,
++                name: "勇者".into(),
++                text: "台词, 带逗号".into(),
++                voice: "v7".into(),
++            },
++            FavEntry {
++                id: 42,
++                flag: 0,
++                name: "魔王".into(),
++                text: "".into(),
++                voice: "v42".into(),
++            },
++        ];
++        let body = serialize_entries(&entries);
++        let parsed = parse_entries(&body);
++        assert_eq!(parsed.len(), 2);
++        assert_eq!(parsed[0].text, "台词, 带逗号");
++        assert_eq!(parsed[1].voice, "v42");
++        assert_eq!(parsed[1].text, "");
++    }
++
++    #[test]
++    fn ignores_junk_lines() {
++        assert!(parse_line("").is_none());
++        assert!(parse_line("garbage").is_none());
++        assert_eq!(parse_entries("x\ny\n").len(), 0);
++    }
++
++    #[test]
++    fn normalizes_windows_paths() {
++        assert_eq!(normalize_save_path("save\\favoice.dat"), "save/favoice.dat");
++        assert_eq!(
++            normalize_save_path("C:\\game\\save\\favoice.dat"),
++            "game/save/favoice.dat"
++        );
++    }
++}
+diff --git a/crates/pal-vm/src/runtime/history_navigation.rs b/crates/pal-vm/src/runtime/history_navigation.rs
+index 8df1e64..ba43cb2 100644
+--- a/crates/pal-vm/src/runtime/history_navigation.rs
++++ b/crates/pal-vm/src/runtime/history_navigation.rs
+@@ -33,6 +33,7 @@ impl ScriptRuntime {
+         if !self.history_navigation.counter_initialized
+             && self.history_navigation.pending.is_empty()
+         {
++            #[cfg(not(target_arch = "wasm32"))]
+             if let Ok(entries) = std::fs::read_dir(&directory) {
+                 for entry in entries.flatten() {
+                     let name = entry.file_name();
+@@ -49,16 +50,40 @@ impl ScriptRuntime {
+             }
+             self.history_navigation.counter_initialized = true;
+         }
++        // One encoded checkpoint is ~1.7 MB. localStorage (wasm) is a few MB
++        // shared with the real save slots, so persisting a replay window would
++        // evict the player's saves. Keep the snapshots in RAM only on wasm;
++        // native builds keep the on-disk window.
++        #[cfg(target_arch = "wasm32")]
++        {
++            self.history_navigation.pending.clear();
++            let live: BTreeSet<_> = self
++                .history_state
++                .icons
++                .records
++                .iter()
++                .map(|r| r.checkpoint)
++                .chain([self.history_state.icons.current_checkpoint])
++                .collect();
++            self.history_navigation
++                .snapshots
++                .retain(|id, _| live.contains(id));
++            return;
++        }
++        #[allow(unreachable_code)]
+         if !self.history_navigation.pending.is_empty() {
+             let result = (|| -> std::io::Result<()> {
+-                std::fs::create_dir_all(&directory)?;
++                crate::host_fs::create_dir_all(&directory)?;
+                 let ids: Vec<_> = self.history_navigation.pending.iter().copied().collect();
+                 for id in ids {
+                     let Some(snapshot) = self.history_navigation.snapshots.get(&id) else {
+                         continue;
+                     };
+                     let bytes = encode_runtime_save_snapshot(snapshot)?;
+-                    std::fs::write(directory.join(format!("hist{:08x}.dat", id as u32)), bytes)?;
++                    crate::host_fs::write(
++                        &directory.join(format!("hist{:08x}.dat", id as u32)),
++                        &bytes,
++                    )?;
+                     self.history_navigation.pending.remove(&id);
+                 }
+                 Ok(())
+@@ -102,7 +127,9 @@ impl ScriptRuntime {
+         if index == 39 {
+             return ExtCallOutcome::Value(i32::from(
+                 self.history_navigation.snapshots.contains_key(&id)
+-                    || path.as_ref().is_some_and(|p| p.is_file()),
++                    || path
++                        .as_ref()
++                        .is_some_and(|p| crate::host_fs::exists(p)),
+             ));
+         }
+         let snapshot = self
+diff --git a/crates/pal-vm/src/runtime/history_query.rs b/crates/pal-vm/src/runtime/history_query.rs
+index 2bc2e67..8797b0a 100644
+--- a/crates/pal-vm/src/runtime/history_query.rs
++++ b/crates/pal-vm/src/runtime/history_query.rs
+@@ -213,6 +213,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+             point_table: PointTable::parse(&[]).unwrap(),
+             graphic_index: None,
+         }
+diff --git a/crates/pal-vm/src/runtime/input_control.rs b/crates/pal-vm/src/runtime/input_control.rs
+index 9cdafbf..52deefa 100644
+--- a/crates/pal-vm/src/runtime/input_control.rs
++++ b/crates/pal-vm/src/runtime/input_control.rs
+@@ -130,6 +130,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+             point_table: PointTable::parse(&[]).unwrap(),
+             graphic_index: None,
+         }
+diff --git a/crates/pal-vm/src/runtime/movies.rs b/crates/pal-vm/src/runtime/movies.rs
+index b4499ba..5132c64 100644
+--- a/crates/pal-vm/src/runtime/movies.rs
++++ b/crates/pal-vm/src/runtime/movies.rs
+@@ -99,11 +99,13 @@ impl ScriptRuntime {
+         let (Some(resources), Some(sprites)) = (resource_manager, sprites) else { return ExtCallOutcome::Continue; };
+         // The EXE probes these three suffixes, in this order. Explicit suffixes
+         // are stripped only by the newer wrapper; PAL itself takes a filename.
+-        let asset = [".wmv", ".mpg", ".avi"].into_iter().find_map(|ext| resources.open(&format!("{name}{ext}")).ok());
++        let asset = [".wmv", ".mpg", ".avi", ".mp4"].into_iter().find_map(|ext| resources.open(&format!("{name}{ext}")).ok());
+         let Some(asset) = asset else {
+-            log::warn!("movie_play could not find a supported movie for {name:?}");
++            log::warn!("[trace-movie] movie_play could not find a supported movie for {name:?}");
+             return ExtCallOutcome::Continue;
+         };
++        log::info!("[trace-movie] movie_play name={:?} asset={:?} bytes={}", name, asset.name, asset.bytes.len());
++        log::info!("[trace-movie] skip_state={:#x} mask={:#x}", self.dispatch_skip_state(), skip_mask);
+         self.finish_full_movie(sprites);
+         let loaded = match self.msprite_system.load_movie(asset.name, asset.bytes) {
+             Ok(loaded) => loaded,
+diff --git a/crates/pal-vm/src/runtime/registered_images.rs b/crates/pal-vm/src/runtime/registered_images.rs
+index 566bb25..72a74f3 100644
+--- a/crates/pal-vm/src/runtime/registered_images.rs
++++ b/crates/pal-vm/src/runtime/registered_images.rs
+@@ -1,9 +1,11 @@
+ //! EXE 0x479900 / reference0x447FE0 / Koikake0x434E30 probe suffix
+ //! loaders until the first successful load. Koikake has only the first four.
+ //! Table 0x4EB680 is initialized at 0x401300; .mpg creates a movie sprite.
++//! `.mp4`（HEVC-in-MP4）排在 `.mpg` 前：同名并存时新编码优先，
++//! 避免保留的原版 MPEG 文件遮蔽替换后的 MP4。
+ use super::*;
+ 
+-pub(super) const SUFFIXES: &[&str] = &[".pgd", ".mpg", ".tga", ".bmp", ".png", ".jpg"];
++pub(super) const SUFFIXES: &[&str] = &[".pgd", ".mp4", ".mpg", ".tga", ".bmp", ".png", ".jpg"];
+ 
+ pub(super) fn load_sprite_resource(
+     manager: &mut ResourceManager,
+@@ -12,14 +14,14 @@ pub(super) fn load_sprite_resource(
+     extended: bool,
+ ) -> anyhow::Result<(LoadedAsset, DecodedImage, Option<MSpriteHandle>)> {
+     let mut last_error = anyhow::anyhow!("sprite resource {name:?} not found");
+-    let suffixes = if extended { SUFFIXES } else { &SUFFIXES[..4] };
++    let suffixes = if extended { SUFFIXES } else { &SUFFIXES[..5] };
+     for suffix in suffixes {
+         // The native helper always appends; an explicit extension is not
+         // stripped by its caller or by the FILE.DAT string resolver.
+         let Ok(mut asset) = manager.open(&format!("{name}{suffix}")) else {
+             continue;
+         };
+-        if *suffix == ".mpg" {
++        if matches!(*suffix, ".mpg" | ".mp4") {
+             match movies.load_movie(asset.name.clone(), std::mem::take(&mut asset.bytes)) {
+                 Ok(movie) => {
+                     let image = DecodedImage {
+@@ -38,6 +40,8 @@ pub(super) fn load_sprite_resource(
+         } else {
+             match decode_asset_image(manager, &asset) {
+                 Ok(image) => return Ok((asset, image, None)),
++                // 宿主原生解码还没好：不能当失败去试下一个后缀（会把 AVIF 当成坏图跳过）。
++                Err(error) if is_image_pending(&error) => return Err(error),
+                 Err(error) => last_error = error,
+             }
+         }
+diff --git a/crates/pal-vm/src/runtime/select.rs b/crates/pal-vm/src/runtime/select.rs
+index c3616bf..7fdb9c1 100644
+--- a/crates/pal-vm/src/runtime/select.rs
++++ b/crates/pal-vm/src/runtime/select.rs
+@@ -45,6 +45,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+             point_table: PointTable::parse(&points).unwrap(),
+             graphic_index: None,
+         }
+diff --git a/crates/pal-vm/src/runtime/tips.rs b/crates/pal-vm/src/runtime/tips.rs
+index 3063b93..8b5e243 100644
+--- a/crates/pal-vm/src/runtime/tips.rs
++++ b/crates/pal-vm/src/runtime/tips.rs
+@@ -1193,6 +1193,10 @@ mod tests {
+             extended_softpal: false,
+             native_build: Default::default(),
+             registered_softpal: false,
++            text_tunnel: false,
++            uif_substitution: None,
++            text_id_offsets: Default::default(),
++            text_dat_utf8: false,
+             point_table: PointTable::parse(&[]).unwrap(),
+             graphic_index: None,
+         };
+diff --git a/crates/pal-vm/src/scene.rs b/crates/pal-vm/src/scene.rs
+index b939388..166e52b 100644
+--- a/crates/pal-vm/src/scene.rs
++++ b/crates/pal-vm/src/scene.rs
+@@ -353,8 +353,19 @@ pub fn rasterize_target_rgba(scene: &FrameScene) -> Vec<u8> {
+ fn rasterize_scene_rgba_inner(scene: &FrameScene, preserve_alpha: bool) -> Vec<u8> {
+     let resolved = resolve_raster_stage(scene);
+     let scene = resolved.as_ref();
+-    let width = scene.logical_width.max(1);
+-    let height = scene.logical_height.max(1);
++    // A corrupt scene size must not turn into a multi-gigabyte request on
++    // wasm32, where `usize` is 32-bit and the wrap trips capacity overflow.
++    let width = scene.logical_width.clamp(1, 8192);
++    let height = scene.logical_height.clamp(1, 8192);
++    if width != scene.logical_width || height != scene.logical_height {
++        log::warn!(
++            "scene size {}x{} clamped to {}x{}",
++            scene.logical_width,
++            scene.logical_height,
++            width,
++            height
++        );
++    }
+     let mut pixels = vec![0u8; width as usize * height as usize * 4];
+     let bg = [
+         (scene.clear_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+diff --git a/crates/pal-vm/src/text_tunnel.rs b/crates/pal-vm/src/text_tunnel.rs
+new file mode 100644
+index 0000000..a29843d
+--- /dev/null
++++ b/crates/pal-vm/src/text_tunnel.rs
+@@ -0,0 +1,292 @@
++//! Glyph substitution table for the localized release.
++//!
++//! The patch replaces common simplified characters with rare ones and remaps
++//! their glyphs, so the stored text is not the text the player sees. These
++//! pairs were recovered by comparing each stored codepoint's outline against
++//! the shipped face: a replaced glyph renders bit-identically to its real
++//! character, which makes the mapping exact rather than heuristic.
++
++/// `(stored codepoint, real codepoint)` sorted by the stored value.
++pub static TUNNEL_MAP: &[(u32, u32)] = &[
++    (0x4E55, 0x989C), (0x4E81, 0x4E7E), (0x4EFA, 0x4F07), (0x4F47, 0x8D23), (0x50D1, 0x7EE7), (0x50E5, 0x60E9),
++    (0x5102, 0x55BB), (0x5137, 0x7EB5), (0x513B, 0x8F68), (0x513C, 0x4F20), (0x514C, 0x8D4F), (0x5190, 0x61D2),
++    (0x52E9, 0x52DA), (0x5331, 0x7741), (0x5356, 0x9909), (0x53C3, 0x7130), (0x542F, 0x88BF), (0x54E2, 0x503E),
++    (0x5504, 0x5457), (0x559E, 0x54A6), (0x55BB, 0x5102), (0x55C7, 0x9519), (0x55EF, 0x755D), (0x560E, 0x5620),
++    (0x5616, 0x7F18), (0x565B, 0x949D), (0x565F, 0x61C9), (0x5678, 0x70C1), (0x5680, 0x9875), (0x56B6, 0x584C),
++    (0x56C1, 0x707E), (0x56C8, 0x80DC), (0x5723, 0x9945), (0x5758, 0x6791), (0x584B, 0x88E4), (0x584C, 0x56B6),
++    (0x5862, 0x4E49), (0x5879, 0x8D2C), (0x58BE, 0x590D), (0x5907, 0x9245), (0x590D, 0x58BE), (0x591F, 0x6AB8),
++    (0x59A9, 0x59A7), (0x5A41, 0x4F24), (0x5AB2, 0x5AD3), (0x5ACB, 0x8D1D), (0x5AD7, 0x6655), (0x5AFB, 0x4EFF),
++    (0x5B2A, 0x7EB8), (0x5BB7, 0x5BC0), (0x5BBD, 0x89BA), (0x5BFB, 0x689F), (0x5BFC, 0x5039), (0x5C1D, 0x8B20),
++    (0x5C42, 0x7D21), (0x5D22, 0x6421), (0x5D84, 0x7EA6), (0x5D87, 0x70BD), (0x5DBC, 0x6267), (0x5DD2, 0x55B1),
++    (0x5DD3, 0x9891), (0x5E40, 0x8BA1), (0x5E5F, 0x5212), (0x5FB7, 0x8ACC), (0x60D5, 0x8B7D), (0x60E9, 0x50E5),
++    (0x60FB, 0x8BEF), (0x6134, 0x626D), (0x6142, 0x4EEA), (0x614D, 0x5242), (0x615F, 0x8F76), (0x616B, 0x63CD),
++    (0x617F, 0x6191), (0x618A, 0x9009), (0x619A, 0x5F20), (0x61AB, 0x8FD9), (0x61C2, 0x8C3A), (0x61D2, 0x5190),
++    (0x61F4, 0x54EA), (0x61FE, 0x6781), (0x621D, 0x6320), (0x6267, 0x5DBC), (0x626D, 0x6134), (0x62E9, 0x8897),
++    (0x6320, 0x621D), (0x63CD, 0x616B), (0x6421, 0x5D22), (0x643E, 0x6DA8), (0x6488, 0x51FB), (0x6493, 0x4E1C),
++    (0x64BB, 0x4FED), (0x64EF, 0x7ED1), (0x6505, 0x9876), (0x6523, 0x8BB2), (0x6586, 0x6585), (0x6655, 0x5AD7),
++    (0x6682, 0x8904), (0x6689, 0x5904), (0x66B8, 0x66E2), (0x66C1, 0x75C9), (0x66C7, 0x6405), (0x66D6, 0x8054),
++    (0x6781, 0x61FE), (0x67A0, 0x6525), (0x67A3, 0x6806), (0x67F5, 0x8C01), (0x685F, 0x6000), (0x689F, 0x5BFB),
++    (0x68B1, 0x4E48), (0x68D7, 0x53D8), (0x6961, 0x8363), (0x6A03, 0x6994), (0x6AB3, 0x5543), (0x6AB8, 0x591F),
++    (0x6ABB, 0x950F), (0x6AD3, 0x62E5), (0x6ADA, 0x87D1), (0x6B12, 0x6FD2), (0x6B5F, 0x9897), (0x6B7F, 0x4E66),
++    (0x6BA4, 0x79FD), (0x6BAF, 0x6E17), (0x6BB1, 0x7ED5), (0x6C08, 0x7F20), (0x6D9C, 0x56F4), (0x6DA8, 0x643E),
++    (0x6E17, 0x6BAF), (0x6E19, 0x641E), (0x6E26, 0x7F29), (0x6E8F, 0x4E61), (0x6ECC, 0x83B7), (0x6EF8, 0x522B),
++    (0x6F23, 0x9A6C), (0x6F2C, 0x6C89), (0x6F41, 0x8D2D), (0x6F86, 0x4E22), (0x6F97, 0x54A7), (0x6FD2, 0x6B12),
++    (0x6FD8, 0x6F29), (0x6FF6, 0x5443), (0x6FFE, 0x6807), (0x7009, 0x6BCF), (0x700F, 0x9646), (0x7015, 0x663E),
++    (0x7018, 0x8FD8), (0x701D, 0x94DB), (0x707E, 0x56C1), (0x70BD, 0x5D87), (0x70C1, 0x5678), (0x712A, 0x7133),
++    (0x7130, 0x53C3), (0x716C, 0x6410), (0x71A6, 0x96C0), (0x71BE, 0x4EB2), (0x71C9, 0x8D44), (0x71FC, 0x6B65),
++    (0x7231, 0x9310), (0x7258, 0x4E60), (0x72A2, 0x9882), (0x734E, 0x9A8C), (0x7370, 0x8138), (0x74BD, 0x79EF),
++    (0x74CF, 0x6740), (0x755D, 0x55EF), (0x75AF, 0x8E60), (0x75C9, 0x66C1), (0x75D9, 0x7F00), (0x75FA, 0x9648),
++    (0x7621, 0x8FDC), (0x7626, 0x86EC), (0x763E, 0x6B16), (0x7646, 0x7D27), (0x7669, 0x68F1), (0x7672, 0x94C3),
++    (0x769A, 0x9C9C), (0x7741, 0x5331), (0x77BC, 0x9A91), (0x77DA, 0x7EF5), (0x78EF, 0x6402), (0x78FD, 0x626F),
++    (0x792B, 0x635F), (0x79EF, 0x74BD), (0x79FD, 0x6BA4), (0x7AC3, 0x9ED1), (0x7AC5, 0x5462), (0x7ADE, 0x825F),
++    (0x7B14, 0x8373), (0x7BE9, 0x7EA4), (0x7C0D, 0x8F7D), (0x7C12, 0x6324), (0x7C2B, 0x953B), (0x7C6C, 0x5956),
++    (0x7D02, 0x95EA), (0x7D1C, 0x67E5), (0x7D21, 0x5C42), (0x7D27, 0x7646), (0x7D3A, 0x7275), (0x7D46, 0x4F60),
++    (0x7D5E, 0x8FC7), (0x7D62, 0x541E), (0x7D73, 0x780D), (0x7D79, 0x70AB), (0x7D8F, 0x8F6F), (0x7DAC, 0x8D26),
++    (0x7DB0, 0x7F13), (0x7DB4, 0x9510), (0x7DB8, 0x563F), (0x7DBE, 0x7529), (0x7DCB, 0x5509), (0x7DD8, 0x4E3D),
++    (0x7DDD, 0x529E), (0x7DDE, 0x7EC3), (0x7DE0, 0x8F6C), (0x7DEC, 0x8DD1), (0x7DEF, 0x5582), (0x7DF2, 0x575F),
++    (0x7E39, 0x8428), (0x7E5A, 0x5251), (0x7E6D, 0x9669), (0x7E79, 0x554A), (0x7E7D, 0x5600), (0x7E93, 0x9690),
++    (0x7E9C, 0x8D35), (0x7EA4, 0x7BE9), (0x7EA6, 0x5D84), (0x7EB5, 0x5137), (0x7EB8, 0x5B2A), (0x7EC3, 0x7DDE),
++    (0x7ED1, 0x64EF), (0x7ED5, 0x6BB1), (0x7EE7, 0x50D1), (0x7EF5, 0x77DA), (0x7F00, 0x75D9), (0x7F13, 0x7DB0),
++    (0x7F18, 0x5616), (0x7F20, 0x6C08), (0x7F29, 0x6E26), (0x7F88, 0x5BA0), (0x7FA1, 0x6F11), (0x7FB6, 0x8C24),
++    (0x7FF9, 0x8BE5), (0x8054, 0x66D6), (0x8079, 0x4E27), (0x807D, 0x8E52), (0x807E, 0x60A8), (0x8085, 0x8D5B),
++    (0x80A6, 0x670C), (0x80AC, 0x6F47), (0x80AD, 0x86CA), (0x80DC, 0x56C8), (0x811B, 0x7ED2), (0x8123, 0x9A71),
++    (0x8129, 0x4FE9), (0x8138, 0x7370), (0x814E, 0x556A), (0x815F, 0x6124), (0x8166, 0x8D4C), (0x8183, 0x6A31),
++    (0x8193, 0x603C), (0x8195, 0x8F84), (0x81A3, 0x72C8), (0x81A4, 0x9709), (0x81B0, 0x8BBF), (0x81B5, 0x5463),
++    (0x81B8, 0x51BB), (0x81BD, 0x5706), (0x81BE, 0x5E18), (0x81BF, 0x9171), (0x81C8, 0x62A2), (0x81CD, 0x997F),
++    (0x81D1, 0x517D), (0x81D4, 0x7925), (0x81D9, 0x730E), (0x81DF, 0x94FE), (0x81FA, 0x9985), (0x8207, 0x9A9A),
++    (0x820A, 0x6123), (0x8216, 0x8FC8), (0x8229, 0x4F1F), (0x822E, 0x6C79), (0x8240, 0x8C0D), (0x825A, 0x6237),
++    (0x825D, 0x58F3), (0x825F, 0x7ADE), (0x8262, 0x5C2C), (0x8268, 0x987F), (0x826A, 0x6CA6), (0x8277, 0x6D4E),
++    (0x8278, 0x5BBE), (0x82BB, 0x90D1), (0x82D9, 0x62E8), (0x82F3, 0x642A), (0x82FA, 0x59D7), (0x8306, 0x6DA4),
++    (0x8316, 0x6073), (0x8318, 0x9605), (0x8323, 0x9C81), (0x8345, 0x76D8), (0x8361, 0x9D9A), (0x8363, 0x6961),
++    (0x8373, 0x7B14), (0x8375, 0x6735), (0x8387, 0x76B1), (0x838A, 0x8D9F), (0x8396, 0x549A), (0x839A, 0x5E86),
++    (0x839F, 0x9976), (0x83B5, 0x8270), (0x83B7, 0x6ECC), (0x83CE, 0x4FA7), (0x83EB, 0x62E2), (0x83F4, 0x53A2),
++    (0x83F7, 0x62FD), (0x83FB, 0x901B), (0x8413, 0x77AA), (0x8420, 0x94FA), (0x8422, 0x6742), (0x8428, 0x7E39),
++    (0x842A, 0x95F7), (0x842C, 0x7CD9), (0x8462, 0x95EF), (0x8466, 0x7840), (0x846E, 0x5575), (0x846F, 0x52B2),
++    (0x8477, 0x8C0B), (0x8479, 0x8BEB), (0x849F, 0x6DA6), (0x84AD, 0x6743), (0x84BB, 0x7535), (0x84C6, 0x644A),
++    (0x84D9, 0x6DA1), (0x84DA, 0x7EF4), (0x84DD, 0x7AAF), (0x8506, 0x626C), (0x8514, 0x7728), (0x8515, 0x9971),
++    (0x8518, 0x575D), (0x851F, 0x806A), (0x8540, 0x9C7C), (0x854B, 0x6D51), (0x855A, 0x631B), (0x8563, 0x76D0),
++    (0x8577, 0x6444), (0x8580, 0x5385), (0x8588, 0x552C), (0x8590, 0x867D), (0x8591, 0x57AE), (0x8594, 0x706D),
++    (0x85B9, 0x80F3), (0x85E5, 0x94A5), (0x85EA, 0x8BE2), (0x85F9, 0x4E24), (0x85FE, 0x7ECD), (0x8602, 0x9965),
++    (0x8606, 0x6323), (0x860B, 0x6C27), (0x8613, 0x9535), (0x8630, 0x9501), (0x864D, 0x4E30), (0x865F, 0x7784),
++    (0x867D, 0x8590), (0x86B0, 0x7A9D), (0x86CA, 0x80AD), (0x86CD, 0x575A), (0x86EC, 0x7626), (0x86EF, 0x4F17),
++    (0x86FB, 0x8C05), (0x8711, 0x7599), (0x8752, 0x8716), (0x875F, 0x5361), (0x8766, 0x73B0), (0x8768, 0x5A74),
++    (0x876A, 0x7EF7), (0x8778, 0x996A), (0x877F, 0x8BDD), (0x8780, 0x87BF), (0x87A2, 0x8BFA), (0x87C4, 0x5450),
++    (0x87C7, 0x52A1), (0x87D0, 0x7EDC), (0x87D1, 0x6ADA), (0x87F2, 0x9500), (0x87F7, 0x8BAE), (0x8805, 0x8BDA),
++    (0x880D, 0x54D2), (0x880E, 0x8C22), (0x880F, 0x4E70), (0x8811, 0x6C64), (0x8823, 0x60EF), (0x8827, 0x75F9),
++    (0x8831, 0x4E1D), (0x8836, 0x8D1E), (0x883B, 0x629A), (0x8842, 0x54BF), (0x8844, 0x7A77), (0x8852, 0x60EE),
++    (0x885E, 0x836F), (0x8875, 0x55D6), (0x8897, 0x62E9), (0x889E, 0x603B), (0x88AE, 0x6362), (0x88B0, 0x4E9A),
++    (0x88B5, 0x5F55), (0x88BF, 0x542F), (0x88C4, 0x8D56), (0x88DD, 0x6252), (0x88E4, 0x584B), (0x88F2, 0x95E8),
++    (0x8904, 0x6682), (0x890C, 0x8C15), (0x891D, 0x5BA1), (0x891E, 0x5219), (0x8938, 0x70E4), (0x893B, 0x5934),
++    (0x894C, 0x89C4), (0x894D, 0x6325), (0x8956, 0x5F39), (0x8960, 0x9488), (0x8964, 0x70EB), (0x896A, 0x8D25),
++    (0x896D, 0x8C0E), (0x8974, 0x8C31), (0x8977, 0x9879), (0x897E, 0x51D1), (0x8988, 0x95F9), (0x898A, 0x5E9F),
++    (0x89A6, 0x5C34), (0x89A9, 0x50BB), (0x89AC, 0x886C), (0x89BA, 0x5BBD), (0x89BD, 0x5FC6), (0x89C0, 0x6D01),
++    (0x89C4, 0x894C), (0x89DD, 0x5435), (0x89E7, 0x8D4B), (0x89F4, 0x54CD), (0x89F8, 0x4E50), (0x8A1B, 0x73AF),
++    (0x8A1F, 0x51C0), (0x8A36, 0x89C9), (0x8A41, 0x69A8), (0x8A46, 0x7EB9), (0x8A63, 0x8BBE), (0x8A6E, 0x5417),
++    (0x8A70, 0x95FB), (0x8A7C, 0x9012), (0x8A82, 0x6C49), (0x8AA1, 0x7ED9), (0x8AA5, 0x5472), (0x8AA8, 0x7F5A),
++    (0x8AB9, 0x561F), (0x8AC2, 0x534F), (0x8AC4, 0x6454), (0x8ACC, 0x5FB7), (0x8AD6, 0x8B91), (0x8ADA, 0x996D),
++    (0x8ADB, 0x4F26), (0x8ADC, 0x5455), (0x8AE0, 0x53E6), (0x8AE1, 0x6DA9), (0x8AE2, 0x8EBA), (0x8AE6, 0x4EEC),
++    (0x8AEB, 0x996E), (0x8AED, 0x8BA9), (0x8AF3, 0x4EFD), (0x8AFA, 0x6E10), (0x8B01, 0x6447), (0x8B0C, 0x6254),
++    (0x8B10, 0x997C), (0x8B14, 0x8865), (0x8B17, 0x957F), (0x8B1A, 0x7F16), (0x8B20, 0x5C1D), (0x8B28, 0x8FDE),
++    (0x8B2B, 0x8BF7), (0x8B33, 0x8BC5), (0x8B3E, 0x684C), (0x8B41, 0x5693), (0x8B49, 0x8BE6), (0x8B4C, 0x6EE5),
++    (0x8B4E, 0x7792), (0x8B56, 0x5E08), (0x8B5F, 0x80C1), (0x8B6F, 0x534E), (0x8B74, 0x7EED), (0x8B7D, 0x60D5),
++    (0x8B80, 0x6811), (0x8B8C, 0x80F6), (0x8B92, 0x5566), (0x8B96, 0x65F7), (0x8B99, 0x7EC4), (0x8BA1, 0x5E40),
++    (0x8BA9, 0x8AED), (0x8BAE, 0x87F7), (0x8BB2, 0x6523), (0x8BBE, 0x8A63), (0x8BBF, 0x81B0), (0x8BC5, 0x8B33),
++    (0x8BDA, 0x8805), (0x8BDD, 0x877F), (0x8BE2, 0x85EA), (0x8BE5, 0x7FF9), (0x8BE6, 0x8B49), (0x8BEB, 0x8479),
++    (0x8BEF, 0x60FB), (0x8BF7, 0x8B2B), (0x8BFA, 0x87A2), (0x8C01, 0x67F5), (0x8C03, 0x92F8), (0x8C05, 0x86FB),
++    (0x8C0B, 0x8477), (0x8C0D, 0x8240), (0x8C0E, 0x896D), (0x8C15, 0x890C), (0x8C22, 0x880E), (0x8C24, 0x7FB6),
++    (0x8C31, 0x8974), (0x8C3A, 0x61C2), (0x8C4E, 0x789F), (0x8C6C, 0x827A), (0x8C7C, 0x8FDF), (0x8C8D, 0x9970),
++    (0x8C8E, 0x8D34), (0x8CAE, 0x8282), (0x8CAF, 0x8D2A), (0x8CB3, 0x5E2E), (0x8CBD, 0x62D6), (0x8CC1, 0x8BFD),
++    (0x8CC2, 0x6001), (0x8CC4, 0x8BA2), (0x8CCD, 0x60EB), (0x8CE4, 0x55B7), (0x8CFB, 0x817B), (0x8D04, 0x8E29),
++    (0x8D05, 0x95EE), (0x8D0D, 0x6EDA), (0x8D10, 0x4E13), (0x8D13, 0x52B3), (0x8D14, 0x594B), (0x8D16, 0x7EC6),
++    (0x8D1D, 0x5ACB), (0x8D1E, 0x8836), (0x8D23, 0x4F47), (0x8D25, 0x896A), (0x8D26, 0x7DAC), (0x8D2A, 0x8CAF),
++    (0x8D2C, 0x5879), (0x8D2D, 0x6F41), (0x8D2F, 0x8484), (0x8D34, 0x8C8E), (0x8D35, 0x7E9C), (0x8D44, 0x71C9),
++    (0x8D4B, 0x89E7), (0x8D4C, 0x8166), (0x8D4F, 0x514C), (0x8D56, 0x88C4), (0x8D5B, 0x8085), (0x8D71, 0x561E),
++    (0x8D9F, 0x838A), (0x8DD1, 0x7DEC), (0x8DFC, 0x70C2), (0x8DFF, 0x589E), (0x8E08, 0x5524), (0x8E10, 0x8D39),
++    (0x8E22, 0x9666), (0x8E29, 0x8D04), (0x8E30, 0x6784), (0x8E34, 0x8651), (0x8E4C, 0x6837), (0x8E50, 0x6D47),
++    (0x8E52, 0x807D), (0x8E60, 0x75AF), (0x8E63, 0x7BE1), (0x8E64, 0x4E3E), (0x8E84, 0x521B), (0x8E8A, 0x949F),
++    (0x8E8B, 0x5458), (0x8E94, 0x5389), (0x8E99, 0x9A70), (0x8EA1, 0x955C), (0x8EAA, 0x680F), (0x8EB0, 0x60AF),
++    (0x8EBA, 0x8AE2), (0x8EBE, 0x53F9), (0x8EC5, 0x6D53), (0x8EC6, 0x5496), (0x8EC8, 0x7EDF), (0x8ECB, 0x8BC1),
++    (0x8EE3, 0x6D4B), (0x8EFB, 0x7978), (0x8EFC, 0x70ED), (0x8EFE, 0x8F7B), (0x8F12, 0x5F02), (0x8F13, 0x5174),
++    (0x8F19, 0x6B22), (0x8F1B, 0x8F70), (0x8F1F, 0x80A4), (0x8F26, 0x529D), (0x8F33, 0x98DE), (0x8F39, 0x4E25),
++    (0x8F3B, 0x9886), (0x8F3E, 0x987E), (0x8F44, 0x5979), (0x8F45, 0x5499), (0x8F46, 0x7A9C), (0x8F49, 0x5B81),
++    (0x8F4C, 0x9634), (0x8F4D, 0x8BC9), (0x8F57, 0x6BD5), (0x8F5C, 0x72F1), (0x8F62, 0x804C), (0x8F63, 0x78B0),
++    (0x8F68, 0x513B), (0x8F6C, 0x7DE0), (0x8F6F, 0x7D8F), (0x8F70, 0x8F1B), (0x8F76, 0x615F), (0x8F7B, 0x8EFE),
++    (0x8F7D, 0x7C0D), (0x8F84, 0x8195), (0x8F88, 0x61E3), (0x8FAD, 0x6E83), (0x8FB7, 0x7F1D), (0x8FC7, 0x7D5E),
++    (0x8FC8, 0x8216), (0x8FD8, 0x7018), (0x8FD9, 0x61AB), (0x8FDA, 0x98A4), (0x8FDC, 0x7621), (0x8FDE, 0x8B28),
++    (0x8FDF, 0x8C7C), (0x8FEF, 0x5976), (0x8FF4, 0x7ED8), (0x9009, 0x618A), (0x900E, 0x5413), (0x9012, 0x8A7C),
++    (0x9015, 0x503C), (0x901B, 0x83FB), (0x9027, 0x8BA8), (0x9039, 0x9898), (0x9049, 0x800D), (0x9056, 0x5494),
++    (0x905E, 0x95F2), (0x906F, 0x62A4), (0x9072, 0x8214), (0x9076, 0x7F1A), (0x9087, 0x6321), (0x9089, 0x5657),
++    (0x90D1, 0x82BB), (0x9112, 0x8FD0), (0x9132, 0x56E2), (0x9156, 0x80E7), (0x9158, 0x7EEA), (0x9171, 0x81BF),
++    (0x9173, 0x96FE), (0x9182, 0x5669), (0x91A4, 0x7237), (0x91AB, 0x7B80), (0x91AF, 0x987B), (0x91C1, 0x4FCF),
++    (0x91CB, 0x5520), (0x91D0, 0x56ED), (0x91D6, 0x810F), (0x91DB, 0x9F50), (0x91DF, 0x7F62), (0x91E1, 0x6251),
++    (0x91E7, 0x8F6E), (0x91F6, 0x98CE), (0x91FC, 0x6EE1), (0x91FF, 0x79BB), (0x920D, 0x8D1F), (0x9211, 0x5BF9),
++    (0x9229, 0x7EA2), (0x922C, 0x521A), (0x9243, 0x9244), (0x9245, 0x5907), (0x9248, 0x6446), (0x9249, 0x7EA7),
++    (0x9250, 0x5355), (0x9257, 0x817E), (0x925B, 0x519B), (0x925D, 0x782C), (0x925E, 0x573A), (0x9262, 0x6512),
++    (0x9293, 0x6491), (0x9295, 0x70E7), (0x929A, 0x9273), (0x929B, 0x4F2A), (0x92B9, 0x4E1A), (0x92E4, 0x88AD),
++    (0x92E9, 0x9002), (0x92F8, 0x8C03), (0x92FA, 0x7EF8), (0x930F, 0x517B), (0x9310, 0x7231), (0x9320, 0x9E21),
++    (0x9322, 0x94BB), (0x9323, 0x620F), (0x9328, 0x9884), (0x932E, 0x76EF), (0x9335, 0x5899), (0x933A, 0x5A07),
++    (0x933B, 0x8D50), (0x9344, 0x8D28), (0x9356, 0x94C1), (0x935C, 0x8F83), (0x9360, 0x4F18), (0x936E, 0x5F7B),
++    (0x937C, 0x672F), (0x938C, 0x5988), (0x9394, 0x52BF), (0x93A7, 0x545B), (0x93AD, 0x7EBF), (0x93B9, 0x665A),
++    (0x93D7, 0x7EB3), (0x93D8, 0x9F99), (0x93DD, 0x6270), (0x93E4, 0x5220), (0x93E5, 0x8BF6), (0x9407, 0x5267),
++    (0x9410, 0x54D7), (0x9413, 0x51CF), (0x9414, 0x96BE), (0x9419, 0x8FBE), (0x941A, 0x5567), (0x9421, 0x5E26),
++    (0x942B, 0x8BFB), (0x9435, 0x8D76), (0x9436, 0x62FC), (0x9438, 0x6BC1), (0x943A, 0x68C0), (0x9441, 0x9635),
++    (0x9444, 0x545C), (0x9452, 0x9668), (0x945B, 0x5C14), (0x9462, 0x8BCD), (0x946A, 0x5E05), (0x9475, 0x573E),
++    (0x947C, 0x8111), (0x947D, 0x8FDD), (0x9481, 0x5E9E), (0x9488, 0x8960), (0x949D, 0x565B), (0x949F, 0x8E8A),
++    (0x94A5, 0x85E5), (0x94BB, 0x9322), (0x94C1, 0x9356), (0x94C3, 0x7672), (0x94DB, 0x701D), (0x94FA, 0x8420),
++    (0x94FE, 0x81DF), (0x9500, 0x87F2), (0x9501, 0x8630), (0x950F, 0x6ABB), (0x9510, 0x7DB4), (0x9519, 0x55C7),
++    (0x9535, 0x8613), (0x953B, 0x7C2B), (0x955C, 0x8EA1), (0x957F, 0x8B17), (0x9582, 0x98D8), (0x9587, 0x60CA),
++    (0x958A, 0x538B), (0x958F, 0x55B5), (0x9596, 0x8D27), (0x9598, 0x4EBF), (0x9599, 0x8BED), (0x95A0, 0x95F4),
++    (0x95A7, 0x5495), (0x95AD, 0x7629), (0x95B9, 0x7075), (0x95CC, 0x987A), (0x95CD, 0x8BC6), (0x95D4, 0x6C47),
++    (0x95D5, 0x7B7E), (0x95DC, 0x89C1), (0x95E2, 0x8C08), (0x95E8, 0x88F2), (0x95EA, 0x7D02), (0x95EE, 0x8D05),
++    (0x95EF, 0x8462), (0x95F2, 0x905E), (0x95F4, 0x95A0), (0x95F7, 0x842A), (0x95F9, 0x8988), (0x95FB, 0x8A70),
++    (0x9605, 0x8318), (0x9628, 0x7ED3), (0x962F, 0x8BA4), (0x9634, 0x8F4C), (0x9635, 0x9441), (0x9646, 0x700F),
++    (0x9648, 0x75FA), (0x964F, 0x8BBA), (0x965D, 0x79CD), (0x965E, 0x89C6), (0x9666, 0x8E22), (0x9668, 0x9452),
++    (0x9669, 0x7E6D), (0x9690, 0x7E93), (0x9695, 0x8BC4), (0x96A8, 0x7EA0), (0x96AA, 0x5F3A), (0x96B1, 0x5173),
++    (0x96B8, 0x961F), (0x96BE, 0x9414), (0x96CB, 0x5757), (0x96DB, 0x6CFD), (0x96DC, 0x4E8F), (0x96FE, 0x9173),
++    (0x9709, 0x81A4), (0x9711, 0x8BB8), (0x9719, 0x8D5E), (0x9724, 0x5B9E), (0x973D, 0x5201), (0x9742, 0x7ECA),
++    (0x9744, 0x91CA), (0x9746, 0x786E), (0x9748, 0x8BB0), (0x9749, 0x4E34), (0x975C, 0x739B), (0x9764, 0x6076),
++    (0x9766, 0x5F52), (0x976B, 0x8FC1), (0x976D, 0x9645), (0x9771, 0x4F19), (0x9779, 0x654C), (0x9781, 0x7EC8),
++    (0x9786, 0x8C13), (0x9790, 0x6C61), (0x979C, 0x70E6), (0x97A6, 0x8F93), (0x97A8, 0x5E94), (0x97B4, 0x5386),
++    (0x97C3, 0x536B), (0x97C6, 0x54FC), (0x97C8, 0x8BF4), (0x97DC, 0x54CE), (0x97F2, 0x53D1), (0x9812, 0x7C7B),
++    (0x9821, 0x9614), (0x9837, 0x4EC5), (0x9838, 0x7ECF), (0x984B, 0x4E3A), (0x984F, 0x8FB9), (0x986F, 0x62A5),
++    (0x9870, 0x5C81), (0x9871, 0x5783), (0x9873, 0x65F6), (0x9875, 0x5680), (0x9876, 0x6505), (0x9879, 0x8977),
++    (0x987A, 0x95CC), (0x987B, 0x91AF), (0x987E, 0x8F3E), (0x987F, 0x8268), (0x9882, 0x72A2), (0x9884, 0x9328),
++    (0x9886, 0x8F3B), (0x9891, 0x5DD3), (0x9897, 0x6B5F), (0x9898, 0x9039), (0x989C, 0x4E55), (0x98A4, 0x8FDA),
++    (0x98AA, 0x8BAD), (0x98AF, 0x95ED), (0x98B1, 0x8FDB), (0x98C6, 0x538C), (0x98CE, 0x91F6), (0x98D8, 0x9582),
++    (0x98DE, 0x8F33), (0x98E9, 0x8038), (0x98ED, 0x707F), (0x98FC, 0x9A73), (0x9903, 0x5939), (0x9909, 0x5356),
++    (0x990C, 0x6E34), (0x9912, 0x8E6D), (0x991E, 0x90BB), (0x9921, 0x6269), (0x9945, 0x5723), (0x994B, 0x52A8),
++    (0x9965, 0x8602), (0x996A, 0x8778), (0x996D, 0x8ADA), (0x996E, 0x8AEB), (0x9970, 0x8C8D), (0x9971, 0x8515),
++    (0x9976, 0x839F), (0x997C, 0x8B10), (0x997F, 0x81CD), (0x9985, 0x81FA), (0x99AD, 0x4EA7), (0x99B4, 0x5F00),
++    (0x99C4, 0x7EC7), (0x99C5, 0x8BD5), (0x99D2, 0x7EAF), (0x99DF, 0x9274), (0x99E2, 0x6C9F), (0x9A01, 0x7CD5),
++    (0x9A2B, 0x8425), (0x9A3E, 0x593A), (0x9A4D, 0x8BB6), (0x9A64, 0x8EB2), (0x9A65, 0x988A), (0x9A6A, 0x8BF1),
++    (0x9A6C, 0x6F23), (0x9A70, 0x8E99), (0x9A71, 0x8123), (0x9A73, 0x98FC), (0x9A8C, 0x734E), (0x9A91, 0x77BC),
++    (0x9A9A, 0x8207), (0x9ACF, 0x565C), (0x9B22, 0x7EDD), (0x9B58, 0x8F66), (0x9BC9, 0x7A33), (0x9BCA, 0x97EC),
++    (0x9BE4, 0x6D82), (0x9BE8, 0x5BAB), (0x9C10, 0x5427), (0x9C32, 0x6218), (0x9C57, 0x9057), (0x9C7C, 0x8540),
++    (0x9C81, 0x8323), (0x9C9C, 0x769A), (0x9CF6, 0x8206), (0x9D07, 0x8F91), (0x9D0E, 0x94A7), (0x9D23, 0x5395),
++    (0x9D3F, 0x9A97), (0x9D51, 0x70BC), (0x9D60, 0x9633), (0x9D61, 0x5478), (0x9D9A, 0x8361), (0x9DD3, 0x9A82),
++    (0x9DF2, 0x607C), (0x9DFA, 0x56FE), (0x9E1A, 0x6D89), (0x9E1B, 0x5986), (0x9E1E, 0x5561), (0x9E21, 0x9320),
++    (0x9E75, 0x5077), (0x9E78, 0x89C2), (0x9ED1, 0x7AC3), (0x9F50, 0x91DB), (0x9F6A, 0x8C28), (0x9F77, 0x7EAA),
++    (0x9F95, 0x626B), (0x9F99, 0x93D8), (0xF900, 0x8C48), (0xF901, 0x66F4), (0xF915, 0x6D1B), (0xF917, 0x73DE),
++    (0xF934, 0x8001), (0xF937, 0x8DEF), (0xF949, 0x96F7), (0xF94C, 0x6A13), (0xF952, 0x52D2), (0xF953, 0x808B),
++    (0xF954, 0x51DC), (0xF95E, 0x4E39), (0xF963, 0x5317), (0xF966, 0x5FA9), (0xF967, 0x4E0D), (0xF968, 0x6CCC),
++    (0xF972, 0x6C88), (0xF976, 0x7565), (0xF97E, 0x91CF), (0xF980, 0x5442), (0xF981, 0x5973), (0xF985, 0x792A),
++    (0xF98A, 0x529B), (0xF98E, 0x5E74), (0xF99E, 0x54BD), (0xF9B8, 0x96B7), (0xF9BA, 0x4E86), (0xF9BB, 0x50DA),
++    (0xF9C6, 0x962E), (0xF9D4, 0x502B), (0xF9D5, 0x5D19), (0xF9D7, 0x8F2A), (0xF9DE, 0x540F), (0xF9E1, 0x674E),
++    (0xF9E3, 0x6CE5), (0xF9F5, 0x6DCB), (0xF9FD, 0x4EC0), (0xFA05, 0x6D1E), (0xFA08, 0x884C), (0xFF5E, 0x8D0A),
++];
++
++/// Rewrite a stored string into the characters the patch draws.
++///
++/// Only meaningful for the localized release: the mapping keys overlap with
++/// characters that are ordinary in a Japanese script (`絆`, `～`, the CP932
++/// NEC/IBM extended-F9 range), so a stock release must never enable it.
++pub fn restore_tunnel_text(text: &str) -> std::borrow::Cow<'_, str> {
++    if !text.chars().any(|ch| needs_restore(ch)) {
++        return std::borrow::Cow::Borrowed(text);
++    }
++    let mut out = String::with_capacity(text.len() + text.len() / 2);
++    for ch in text.chars() {
++        match lookup(ch) {
++            Some(real) => out.push(real),
++            None => out.push(ch),
++        }
++    }
++    std::borrow::Cow::Owned(out)
++}
++
++/// Density probe over a `Text.dat` table deciding whether the tunnel mapping
++/// applies to this install.
++///
++/// The localized patch stores its Chinese text in Shift-JIS by routing every
++/// mapped character through a rare-codepoint key, so keys appear at double-digit
++/// percentage density. A stock Japanese release still contains a handful of
++/// keys (`絆`, `～`, F9xx compatibility ideographs), but only fractions of a
++/// percent. Measured on the two audited releases: localized 20.2%, stock 0.39%.
++///
++/// Decoding uses Shift-JIS because both the patch and the stock release store
++/// single-byte-shifted text; a table that fails to decode is left untouched.
++pub fn detect_enabled(bytes: &[u8]) -> bool {
++    use pal_asset::Nls;
++
++    let Ok(decoded) = Nls::ShiftJis.decode(bytes) else {
++        return false;
++    };
++    let mut total: usize = 0;
++    let mut hits: usize = 0;
++    for ch in decoded.chars() {
++        if ch.is_ascii() {
++            continue;
++        }
++        total += 1;
++        if lookup(ch).is_some() {
++            hits += 1;
++        }
++    }
++    // Too little non-ASCII text to tell anything apart; stay conservative.
++    if total < 256 {
++        return false;
++    }
++    (hits as f64) / (total as f64) >= 0.05
++}
++
++fn lookup(ch: char) -> Option<char> {
++    let key = ch as u32;
++    TUNNEL_MAP
++        .binary_search_by_key(&key, |entry| entry.0)
++        .ok()
++        .and_then(|index| char::from_u32(TUNNEL_MAP[index].1))
++}
++
++fn needs_restore(ch: char) -> bool {
++    lookup(ch).is_some()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sjis(text: &str) -> Vec<u8> {
++        pal_asset::Nls::ShiftJis.encode(text).expect("sjis encode")
++    }
++
++    /// Header + enough dense-key dialogue to cross the threshold: the localized
++    /// release routes its Chinese text through rare-codepoint keys.
++    #[test]
++    fn dense_key_table_enables_restore() {
++        let mut bytes = b"$TEXT_LIST__3%\0\0".to_vec();
++        bytes.extend_from_slice(&0u32.to_le_bytes());
++        bytes.extend_from_slice(&sjis("絆繹梱絆繹梱絆繹梱絆繹梱絆繹梱絆繹梱\0"));
++        for id in 1..40u32 {
++            bytes.extend_from_slice(&id.to_le_bytes());
++            bytes.extend_from_slice(&sjis("絆繹梱絆繹梱絆繹梱絆繹梱絆繹梱\0"));
++        }
++        assert!(detect_enabled(&bytes));
++    }
++
++    /// Stock Japanese text only trips a few keys (`絆`, `～`); below the
++    /// threshold the table must stay off so ordinary characters survive.
++    #[test]
++    fn stock_japanese_table_stays_disabled() {
++        let mut bytes = b"_TEXT_LIST__7%\0\0".to_vec();
++        bytes.extend_from_slice(&0u32.to_le_bytes());
++        bytes.extend_from_slice(&sjis(
++            "転性魔王さまは勇者に勝てない！ふたりの絆は深まるばかりだよ～",
++        ));
++        for id in 1..40u32 {
++            bytes.extend_from_slice(&id.to_le_bytes());
++            bytes.extend_from_slice(&sjis(
++                "魔王と勇者ののどかな日々、口げんかもそこそこ、今日も平穏に過ぎていく～",
++            ));
++        }
++        assert!(!detect_enabled(&bytes));
++        // The restore itself is a no-op on such text apart from the mapped keys.
++        assert_eq!(restore_tunnel_text("君は勝てない"), std::borrow::Cow::Borrowed("君は勝てない"));
++    }
++
++    /// Undecodable bytes stay conservative: no restore.
++    #[test]
++    fn undecodable_table_stays_disabled() {
++        assert!(!detect_enabled(&[0x81, 0x7F, 0x9F, 0xFC]));
++        assert!(!detect_enabled(b"tiny"));
++    }
++}
+diff --git a/crates/pal-vm/src/uif_substitution.rs b/crates/pal-vm/src/uif_substitution.rs
+new file mode 100644
+index 0000000..7863dcb
+--- /dev/null
++++ b/crates/pal-vm/src/uif_substitution.rs
+@@ -0,0 +1,156 @@
++//! Character substitution driven by the game's own `uif_config.json`.
++//!
++//! AI-translation releases (CialloHook injector) persist their translated
++//! text into `Text.dat` while restricted to the Shift-JIS codepoints the
++//! engine can encode: characters outside Shift-JIS are stored as stand-in
++//! glyphs and the injector rewrites them at draw time. The substitution table
++//! ships with the game as `character_substitution` in `uif_config.json`
++//! (`source_characters` / `target_characters`, pairwise equal length).
++//! Applying it engine-side reproduces what the native injector draws without
++//! the Windows-only hook.
++
++/// `(stored codepoint, displayed codepoint)` sorted by the stored value.
++#[derive(Debug)]
++pub struct SubstitutionMap {
++    pairs: Vec<(u32, u32)>,
++}
++
++impl SubstitutionMap {
++    /// Parse the map out of a `uif_config.json` byte blob.
++    ///
++    /// The two character lists are plain UTF-8 arrays with no escapes in this
++    /// field, so a bounded scan is enough and keeps the VM free of a JSON
++    /// dependency. `enable` must be true or the map is rejected.
++    pub fn from_config_bytes(bytes: &[u8]) -> Option<Self> {
++        let text = std::str::from_utf8(bytes).ok()?;
++        let block = extract_object_block(text, "character_substitution")?;
++        if !flag_is_true(block, "enable") {
++            return None;
++        }
++        let source = extract_string_field(block, "source_characters")?;
++        let target = extract_string_field(block, "target_characters")?;
++        let source: Vec<char> = source.chars().collect();
++        let target: Vec<char> = target.chars().collect();
++        if source.len() != target.len() || source.is_empty() {
++            return None;
++        }
++        let mut pairs: Vec<(u32, u32)> = source
++            .into_iter()
++            .zip(target)
++            .filter(|(stored, shown)| stored != shown)
++            .map(|(stored, shown)| (stored as u32, shown as u32))
++            .collect();
++        pairs.sort_unstable_by_key(|pair| pair.0);
++        pairs.dedup_by_key(|pair| pair.0);
++        if pairs.is_empty() {
++            return None;
++        }
++        Some(Self { pairs })
++    }
++
++    fn lookup(&self, ch: char) -> Option<char> {
++        let key = ch as u32;
++        self.pairs
++            .binary_search_by_key(&key, |pair| pair.0)
++            .ok()
++            .and_then(|index| char::from_u32(self.pairs[index].1))
++    }
++
++    /// Rewrite a stored string into what the player is meant to read.
++    pub fn restore<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
++        if !text.chars().any(|ch| self.lookup(ch).is_some()) {
++            return std::borrow::Cow::Borrowed(text);
++        }
++        let mut out = String::with_capacity(text.len());
++        for ch in text.chars() {
++            out.push(self.lookup(ch).unwrap_or(ch));
++        }
++        std::borrow::Cow::Owned(out)
++    }
++}
++
++/// Extract the object literal that belongs to a named top-level key.
++///
++/// The substitution lists contain no braces or quotes, so counting `{}` from
++/// the value's opening brace finds the end of the block.
++fn extract_object_block<'a>(text: &'a str, key: &str) -> Option<&'a str> {
++    let pattern = format!("\"{key}\"");
++    let start = text.find(&pattern)? + pattern.len();
++    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
++    let rest = rest.strip_prefix('{')?;
++    let mut depth = 1usize;
++    for (offset, ch) in rest.char_indices() {
++        match ch {
++            '{' => depth += 1,
++            '}' => {
++                depth -= 1;
++                if depth == 0 {
++                    return Some(&rest[..=offset]);
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++/// True when a `"key": true` boolean field appears in the document.
++fn flag_is_true(text: &str, key: &str) -> bool {
++    let pattern = format!("\"{key}\":");
++    text.find(&pattern).is_some_and(|position| {
++        text[position + pattern.len()..]
++            .trim_start()
++            .starts_with("true")
++    })
++}
++
++/// Read the raw value of a `"key": "value"` string field, tolerating spacing.
++fn extract_string_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
++    let pattern = format!("\"{key}\":");
++    let start = text.find(&pattern)? + pattern.len();
++    let rest = text[start..].trim_start().strip_prefix('"')?;
++    let end = rest.find('"')?;
++    Some(&rest[..end])
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_pairwise_lists_and_restores() {
++        let config = r#"{
++  "tunnel_decoder": { "enable": false, "mapping": "" },
++  "character_substitution": {
++    "enable": true,
++    "source_characters": "這鷽親",
++    "target_characters": "这哼亲"
++  }
++}"#
++        .as_bytes();
++        let map = SubstitutionMap::from_config_bytes(config).expect("map");
++        // Only mapped characters are rewritten; others pass through untouched.
++        assert_eq!(map.restore("能不能別這麼鷽鷽鷽"), "能不能別这麼哼哼哼");
++    }
++
++    #[test]
++    fn disabled_or_mismatched_lists_are_rejected() {
++        let disabled = r#""character_substitution": { "enable": false, "source_characters": "這", "target_characters": "这" }"#.as_bytes();
++        assert!(SubstitutionMap::from_config_bytes(disabled).is_none());
++        let mismatched = r#""character_substitution": { "enable": true, "source_characters": "這", "target_characters": "这这" }"#.as_bytes();
++        assert!(SubstitutionMap::from_config_bytes(mismatched).is_none());
++        assert!(SubstitutionMap::from_config_bytes(b"not json").is_none());
++        assert!(SubstitutionMap::from_config_bytes(b"").is_none());
++    }
++
++    #[test]
++    fn identical_pairs_are_dropped_and_restore_is_noop_without_hits() {
++        let config = r#""character_substitution": { "enable": true, "source_characters": "這日", "target_characters": "这日" }"#.as_bytes();
++        let map = SubstitutionMap::from_config_bytes(config).expect("map");
++        assert_eq!(
++            map.restore("日本語の日"),
++            std::borrow::Cow::<str>::Borrowed("日本語の日")
++        );
++        assert_eq!(map.restore("這是一"), std::borrow::Cow::<str>::Owned("这是一".to_owned()));
++    }
++}
