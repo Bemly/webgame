@@ -1,6 +1,6 @@
-/* 深色剧场风格：画布居中、工具栏贴底 */
+/* 深色剧场风格：画布铺满视口，控制条悬浮 */
 :root {
-  --bg: #0b0d12;
+  --bg: #000;
   --panel: #151922;
   --panel-2: #1d232f;
   --line: #2a3242;
@@ -15,7 +15,7 @@
 html, body {
   margin: 0;
   height: 100%;
-  background: radial-gradient(1200px 700px at 50% 0%, #131826 0%, var(--bg) 70%);
+  background: var(--bg);
   color: var(--text);
   font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   overflow: hidden;
@@ -27,17 +27,17 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding-bottom: 46px;
+  background: var(--bg);
 }
 
 #sena-canvas {
   max-width: 100vw;
-  max-height: calc(100vh - 46px);
+  max-height: 100vh;
   width: auto;
   height: auto;
   aspect-ratio: 16 / 9;
   background: #000;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--line);
+  border: 0;
   outline: none;
   cursor: pointer;
   image-rendering: auto;
@@ -49,8 +49,8 @@ html, body {
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgba(8, 10, 15, 0.92);
-  backdrop-filter: blur(6px);
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(3px);
   z-index: 30;
   transition: opacity 0.35s ease;
 }
@@ -98,24 +98,36 @@ html, body {
 #status { font-size: 13px; color: var(--text); }
 .panel .hint { margin-top: 10px; font-size: 12px; color: var(--muted); }
 
-/* 工具栏 */
+/* 控制条：悬浮胶囊，不占画面空间 */
 #toolbar {
   position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 46px;
+  left: 50%;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  height: 40px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 14px;
-  border-top: 1px solid var(--line);
-  background: rgba(13, 16, 23, 0.92);
-  backdrop-filter: blur(8px);
+  padding: 0 12px;
+  max-width: calc(100vw - 24px);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  background: rgba(13, 16, 23, 0.62);
+  backdrop-filter: blur(16px) saturate(1.3);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
   font-size: 12px;
   color: var(--muted);
   z-index: 20;
+  opacity: 0.16;
+  transition: opacity 0.22s ease;
+  white-space: nowrap;
 }
+
+#toolbar > * { flex: 0 0 auto; }
+
+#toolbar:hover,
+#toolbar:focus-within,
+#toolbar.show { opacity: 1; }
 
 #game-title {
   color: var(--text);
@@ -123,15 +135,16 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 46vw;
+  max-width: 24vw;
+  flex: 0 1 auto;
 }
 
 #toolbar select,
 #toolbar button {
-  height: 28px;
-  border-radius: 7px;
+  height: 26px;
+  border-radius: 999px;
   border: 1px solid var(--line);
-  background: var(--panel-2);
+  background: rgba(29, 35, 47, 0.85);
   color: var(--text);
   font-size: 12px;
   padding: 0 10px;
@@ -141,13 +154,11 @@ html, body {
 #toolbar button:hover,
 #toolbar select:hover { border-color: #3b465c; }
 
-#toolbar #reload { margin-left: auto; }
-
 /* 错误层 */
 #error-panel {
   position: fixed;
   right: 16px;
-  bottom: 58px;
+  bottom: 66px;
   width: min(680px, 60vw);
   max-height: 46vh;
   border: 1px solid #5a2635;
