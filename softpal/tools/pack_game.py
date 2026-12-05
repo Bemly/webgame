@@ -56,15 +56,30 @@ def sha1_file(path: str) -> str:
 
 
 def used_codepoints(root: str) -> set[int]:
-    """汉化文本实际用到的码位。
+    """文本实际用到的码位，用来切字体子集。
 
-    这些是「SJIS 解码后的码位」，补丁字体正是按它们做私用映射的，
-    所以只能拿它们去切字体——按正确汉字去切会切出错误的字形。
+    有 TEXT.DAT.utf8 时按真 Unicode 取（此时 alyce 的 cmap 直接指向正确字形）；
+    否则退回 SJIS 解码后的码位（私用映射版本）。
     """
     points: set[int] = set()
     for lo, hi in ((0x20, 0x7E), (0x3000, 0x303F), (0xFF01, 0xFF5E),
                    (0x2010, 0x201F), (0x2026, 0x2026), (0x00A0, 0x00FF)):
         points.update(range(lo, hi + 1))
+
+    utf8_text = os.path.join(root, "data", "TEXT.DAT.utf8")
+    if os.path.isfile(utf8_text):
+        blob = open(utf8_text, "rb").read()
+        position = 0x10
+        while position + 4 <= len(blob):
+            end = blob.find(b"\0", position + 4)
+            if end < 0:
+                break
+            points.update(ord(c) for c in blob[position + 4:end].decode("utf-8", "replace"))
+            position = end + 1
+        script = os.path.join(root, "data", "SCRIPT.SRC")
+        if os.path.isfile(script):
+            points.update(ord(c) for c in open(script, "rb").read().decode("cp932", "replace"))
+        return points
 
     text_dat = os.path.join(root, "data", "TEXT.DAT")
     if os.path.isfile(text_dat):
@@ -153,6 +168,17 @@ def main() -> None:
     pal_dll = find_pal_dll(root, pal_flag)
 
     files = collect(root)
+
+    # TEXT.DAT.utf8 是 text_to_utf8.py 的产物：用它顶替 data/TEXT.DAT，
+    # 文本就是真 Unicode，引擎按 UTF-8 解码、字体按真码位切子集。
+    utf8_text = os.path.join(root, "data", "TEXT.DAT.utf8")
+    text_nls = "sjis"
+    if os.path.isfile(utf8_text):
+        files = [(n, utf8_text if n.lower() == "data/text.dat" else path) for n, path in files]
+        files = [(n, path) for n, path in files if not n.lower().endswith(".utf8")]
+        text_nls = "utf8"
+        print("[pack] 使用 data/TEXT.DAT.utf8（真 Unicode），nls=utf8", flush=True)
+
     present = {n.lower() for n, _ in files}
     if "dll/pal.dll" not in present:
         if pal_dll:
@@ -234,6 +260,7 @@ def main() -> None:
     manifest = {
         "format": "spk1",
         "version": version,
+        "nls": text_nls,
         "title": os.path.basename(root.rstrip(os.sep)),
         "raw": total_raw,
         "packed": cursor,

@@ -62,6 +62,20 @@ https://<本机IP>:8123/
 移动端：竖屏时画面自动转 90°（当成横屏铺满），控制条上的「旋转」可以手动切 0/90/180/270。
 轻点推进、长按 = 右键（隐藏 UI / 回退）。
 
+## 文本编码
+
+汉化版原始 TEXT.DAT 是「cp932 字节 + 字体私用映射」：直接解码得到的是假名/日文汉字，
+靠 alyce 字体把中文字形顶到 JIS 码位上。`tools/text_to_utf8.py` 会把它们转成真 Unicode：
+
+```bash
+python3 tools/text_to_utf8.py "<游戏目录>"   # 产出 data/TEXT.DAT.utf8
+```
+
+原理：alyce 里同一轮廓出现两次（真字码位 + 被占用的 JIS 码位），原文字节必须是合法
+Shift-JIS，而简体真字通常不在 JIS 范围，于是取「不能编码为 Shift-JIS」的那个。
+`pack_game.py` 发现有 `TEXT.DAT.utf8` 就用它顶替 `data/TEXT.DAT`，并在 `game.json`
+写 `nls: utf8`，前端据此锁定解码方式（编码下拉会灰掉，避免选错乱码）。
+
 ## 依赖
 
 - Rust + `wasm32-unknown-unknown` target
