@@ -57,17 +57,56 @@
       <pre id="error-text"></pre>
     </div>
 
-    <div id="toolbar">
-      <span id="game-title">Sena</span>
-      <label for="nls">文本编码</label>
-      <select id="nls">
-        <option value="sjis" selected>Shift-JIS</option>
-        <option value="gbk">GBK</option>
-        <option value="utf8">UTF-8</option>
-      </select>
-      <button id="rotate" title="旋转画面">旋转</button>
-      <button id="reload">重载</button>
-      <button id="fullscreen">全屏</button>
+    <!-- 左上角圆形开关：默认收起，不挡画面；点一下才展开面板 -->
+    <button id="hud-toggle" title="菜单" aria-expanded="false" aria-controls="hud-panel">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round" />
+      </svg>
+    </button>
+
+    <div id="hud-panel" hidden>
+      <div class="hud-head">
+        <span id="game-title">Sena</span>
+        <button id="hud-close" title="收起">×</button>
+      </div>
+
+      <section class="hud-block">
+        <div class="hud-label">存档槽位</div>
+        <div id="slot-list" class="slot-list"></div>
+        <div class="hud-row">
+          <button id="slot-add">新建槽位</button>
+          <button id="slot-save">存入当前进度</button>
+        </div>
+        <div class="hud-hint">槽位存的是整份存档（系统、CG、语音与全部中断点），不是游戏内的中断点。</div>
+      </section>
+
+      <section class="hud-block">
+        <div class="hud-label">导入 / 导出</div>
+        <div class="hud-row">
+          <button id="save-export">导出为文件</button>
+          <button id="save-import">从文件导入</button>
+        </div>
+        <input id="save-file" type="file" accept=".json,.sena,application/json" hidden />
+        <div class="hud-hint" id="io-note"></div>
+      </section>
+
+      <section class="hud-block">
+        <div class="hud-label">画面</div>
+        <div class="hud-row">
+          <button id="rotate">旋转</button>
+          <button id="fullscreen">全屏</button>
+          <button id="reload">重载</button>
+        </div>
+        <div class="hud-row">
+          <label for="nls">文本编码</label>
+          <select id="nls">
+            <option value="sjis">Shift-JIS</option>
+            <option value="gbk">GBK</option>
+            <option value="utf8">UTF-8</option>
+          </select>
+        </div>
+      </section>
     </div>
   </div>
 

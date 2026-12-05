@@ -607,22 +607,282 @@ function initialRotation() {
   return window.matchMedia("(orientation: portrait) and (max-width: 900px)").matches ? 90 : 0;
 }
 
-// 控制条自动淡出：鼠标/触摸活动时显示，静止 2.2s 后隐到 16% 不透明度。
-function initToolbarAutoHide() {
-  const toolbar = document.getElementById("toolbar");
-  let timer = 0;
-  const poke = () => {
-    toolbar.classList.add("show");
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      const busy = toolbar.matches(":hover") || toolbar.matches(":focus-within");
-      if (!busy) toolbar.classList.remove("show");
-    }, 2200);
+// ---- 存档集合：localStorage 里的所有 sena.save:* 合起来算「一整份存档」 ----
+// 游戏内的中断点/系统设置/CG 解锁表都在这一组键里，槽位和导入导出搬的就是它。
+function saveKeys() {
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (key && key.startsWith(SAVE_PREFIX)) keys.push(key);
+  }
+  return keys;
+}
+
+function collectSaveSet() {
+  const out = {};
+  for (const key of saveKeys()) out[key.slice(SAVE_PREFIX.length)] = localStorage.getItem(key);
+  return out;
+}
+
+function applySaveSet(map) {
+  for (const key of saveKeys()) localStorage.removeItem(key);
+  for (const [path, value] of Object.entries(map || {})) {
+    if (typeof value === "string") localStorage.setItem(saveKey(path), value);
+  }
+}
+
+// ---- 槽位：整份存档放 IndexedDB（localStorage 只有 5MB，多槽位装不下） ----
+const SLOT_DB = "sena-slot-db";
+const SLOT_STORE = "slots";
+let slotCache = [];
+let activeSlotId = null;
+
+function openSlotDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(SLOT_DB, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(SLOT_STORE)) {
+        db.createObjectStore(SLOT_STORE, { keyPath: "id", autoIncrement: true });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function slotTx(mode, run) {
+  const db = await openSlotDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SLOT_STORE, mode);
+    const store = tx.objectStore(SLOT_STORE);
+    let result;
+    try {
+      result = run(store);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    tx.oncomplete = () => {
+      db.close();
+      resolve(result && result.result !== undefined ? result.result : result);
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+async function listSlots() {
+  const all = await slotTx("readonly", (store) => store.getAll());
+  slotCache = (all || []).sort((a, b) => b.updatedAt - a.updatedAt);
+  return slotCache;
+}
+
+async function saveSlot(slot) {
+  return slotTx("readwrite", (store) => (slot.id ? store.put(slot) : store.add(slot)));
+}
+
+async function dropSlot(id) {
+  return slotTx("readwrite", (store) => store.delete(id));
+}
+
+function formatTime(ms) {
+  const d = new Date(ms || Date.now());
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function slotSizeText(data) {
+  let bytes = 0;
+  for (const value of Object.values(data || {})) bytes += Math.ceil((value.length * 3) / 4);
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function setNote(text) {
+  const el = document.getElementById("io-note");
+  if (el) el.textContent = text;
+}
+
+async function refreshSlots() {
+  const list = document.getElementById("slot-list");
+  if (!list) return;
+  try {
+    await listSlots();
+  } catch (error) {
+    list.innerHTML = `<div class="slot-empty">IndexedDB 不可用：${error.message}</div>`;
+    return;
+  }
+  if (!slotCache.length) {
+    list.innerHTML = '<div class="slot-empty">还没有槽位。先玩一会儿，再点「存入当前进度」。</div>';
+    return;
+  }
+  list.innerHTML = "";
+  for (const slot of slotCache) {
+    const box = document.createElement("div");
+    box.className = "slot" + (slot.id === activeSlotId ? " active" : "");
+    const count = Object.keys(slot.data || {}).length;
+    box.innerHTML = `
+      <div class="slot-name">${escapeHtml(slot.name || "未命名槽位")}</div>
+      <div class="slot-meta">${formatTime(slot.updatedAt)} · ${slotSizeText(slot.data)} · ${count} 个文件</div>
+      <div class="slot-actions">
+        <button data-act="load">读取</button>
+        <button data-act="overwrite">覆盖</button>
+        <button data-act="download">导出</button>
+        <button data-act="del">删除</button>
+      </div>`;
+    box.querySelector('[data-act="load"]').addEventListener("click", () => loadSlotIntoGame(slot));
+    box.querySelector('[data-act="overwrite"]').addEventListener("click", () => overwriteSlot(slot));
+    box.querySelector('[data-act="download"]').addEventListener("click", () => downloadSave(slot.name, slot.data));
+    box.querySelector('[data-act="del"]').addEventListener("click", () => removeSlot(slot));
+    list.appendChild(box);
+  }
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+  ));
+}
+
+async function loadSlotIntoGame(slot) {
+  const data = collectSaveSet();
+  if (Object.keys(data).length) {
+    const current = slotCache.find((s) => s.name === "自动备份（读取前）");
+    const backup = current || { name: "自动备份（读取前）", data, createdAt: Date.now() };
+    backup.data = data;
+    backup.updatedAt = Date.now();
+    await saveSlot(backup);
+  }
+  applySaveSet(slot.data);
+  activeSlotId = slot.id;
+  setNote(`已载入「${slot.name}」，正在重载游戏…`);
+  setTimeout(() => window.location.reload(), 400);
+}
+
+async function overwriteSlot(slot) {
+  slot.data = collectSaveSet();
+  slot.updatedAt = Date.now();
+  await saveSlot(slot);
+  activeSlotId = slot.id;
+  await refreshSlots();
+  setNote(`已覆盖「${slot.name}」。`);
+}
+
+async function removeSlot(slot) {
+  await dropSlot(slot.id);
+  if (activeSlotId === slot.id) activeSlotId = null;
+  await refreshSlots();
+  setNote(`已删除「${slot.name}」。`);
+}
+
+function downloadSave(name, data) {
+  const payload = {
+    format: "sena-saveset",
+    version: 1,
+    game: state.manifest?.title || "sena",
+    savedAt: Date.now(),
+    name,
+    data,
   };
-  window.addEventListener("pointermove", poke, { passive: true });
-  window.addEventListener("pointerdown", poke, { passive: true });
-  window.addEventListener("keydown", poke, { passive: true });
-  poke();
+  const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+  a.href = url;
+  a.download = `${(state.manifest?.title || "sena").slice(0, 24)}-${stamp}.sena.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+async function importSaveFile(file) {
+  const text = await file.text();
+  const payload = JSON.parse(text);
+  if (!payload || payload.format !== "sena-saveset" || typeof payload.data !== "object") {
+    throw new Error("不是本游戏的存档文件（缺少 sena-saveset 标记）");
+  }
+  const name = payload.name || file.name.replace(/\.(sena\.)?json$/i, "");
+  const record = {
+    name: `${name}（导入）`,
+    data: payload.data,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  await saveSlot(record);
+  await refreshSlots();
+  applySaveSet(payload.data);
+  setNote("导入成功，已载入并重载游戏…");
+  setTimeout(() => window.location.reload(), 500);
+}
+
+// ---- 左上角圆形开关：默认收起，只有点了才展开面板 ----
+function initHud() {
+  const toggle = document.getElementById("hud-toggle");
+  const panel = document.getElementById("hud-panel");
+  const close = document.getElementById("hud-close");
+  if (!toggle || !panel) return;
+
+  const setOpen = (open) => {
+    panel.hidden = !open;
+    toggle.classList.toggle("open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open) refreshSlots();
+  };
+  toggle.addEventListener("click", () => setOpen(panel.hidden));
+  close?.addEventListener("click", () => setOpen(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !panel.hidden) setOpen(false);
+  });
+
+  document.getElementById("slot-save")?.addEventListener("click", async () => {
+    const data = collectSaveSet();
+    if (!Object.keys(data).length) {
+      setNote("当前还没有任何存档：先在游戏里存一次（Q.Save / 中断）。");
+      return;
+    }
+    const name = `槽位 ${slotCache.length + 1}`;
+    await saveSlot({ name, data, createdAt: Date.now(), updatedAt: Date.now() });
+    await refreshSlots();
+    setNote(`已存入「${name}」。`);
+  });
+
+  document.getElementById("slot-add")?.addEventListener("click", async () => {
+    const data = collectSaveSet();
+    const index = slotCache.length + 1;
+    await saveSlot({
+      name: `槽位 ${index}`,
+      data: Object.keys(data).length ? data : {},
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await refreshSlots();
+    setNote("已新建槽位。空白槽位可以随时被「存入当前进度」覆盖。");
+  });
+
+  document.getElementById("save-export")?.addEventListener("click", () => {
+    const data = collectSaveSet();
+    if (!Object.keys(data).length) {
+      setNote("当前没有存档可导出。");
+      return;
+    }
+    downloadSave("当前进度", data);
+    setNote("已导出为文件。");
+  });
+
+  const fileInput = document.getElementById("save-file");
+  document.getElementById("save-import")?.addEventListener("click", () => fileInput?.click());
+  fileInput?.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!file) return;
+    try {
+      await importSaveFile(file);
+    } catch (error) {
+      setNote(`导入失败：${error.message}`);
+    }
+  });
 }
 
 // 资源包自己声明了正确编码（game.json 的 nls）就锁定它：
@@ -665,7 +925,7 @@ async function boot() {
 
     state.rotation = initialRotation();
     fitCanvas();
-    initToolbarAutoHide();
+    initHud();
     module.start_sena_from_directory("sena-canvas", "[]", nls);
 
     state.started = true;

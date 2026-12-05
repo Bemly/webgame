@@ -317,12 +317,21 @@ impl DeviceTrait for Device {
                             .expect("Unable to get a read lock on the time cursor");
                         // Synchronise first buffer as necessary (eg. keep the time value
                         // referenced to the context clock).
-                        if *time_at_start_of_buffer > 0.001 {
+                        let scheduled = if *time_at_start_of_buffer > 0.001 {
                             *time_at_start_of_buffer
                         } else {
                             // 25ms of time to fetch the first sample data, increase to avoid
                             // initial underruns.
                             now + 0.025
+                        };
+                        // 主线程被点击/解码卡住时 ended 事件会迟到，游标落进过去。
+                        // 直接 schedule 过去时间会与仍在播放的 buffer 重叠（听感是
+                        // 「咔一下断掉」）。宁可对齐到未来并跳过被卡顿吃掉的那一格，
+                        // 也不让两个 buffer 叠着播。
+                        if scheduled > now {
+                            scheduled
+                        } else {
+                            now + 0.005
                         }
                     };
 
