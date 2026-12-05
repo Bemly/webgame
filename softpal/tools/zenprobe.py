@@ -302,6 +302,20 @@ def main() -> None:
                 break
         log(f"boot_ok={boot_ok}")
 
+        # 截图（视觉验证）
+        def snap(name: str):
+            try:
+                shot = m.send("WebDriver:TakeScreenshot", {})
+                data = shot.get("value") if isinstance(shot, dict) else None
+                if isinstance(data, dict):
+                    data = data.get("data")
+                if isinstance(data, str):
+                    import base64 as b64
+                    open(os.path.join(outdir, name), "wb").write(b64.b64decode(data.split(",")[-1]))
+                    log(f"screenshot {name}")
+            except Exception as e:
+                log(f"screenshot fail: {str(e)[:150]}")
+
         # 点击推进 + 增量拉日志
         n = 0
         end = time.time() + click_secs
@@ -312,6 +326,10 @@ def main() -> None:
                 n += 1
                 if n % 5 == 0:
                     log(f"click #{n}: {r.get('value')}")
+                if n == 3:
+                    snap("shot-title.png")
+                if n == 30:
+                    snap("shot-mid.png")
             except RuntimeError as e:
                 log(f"click err: {str(e)[:200]}")
                 time.sleep(1)

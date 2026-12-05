@@ -1,0 +1,898 @@
+diff --git a/crates/pal-vm/src/wasm_render_gl.rs b/crates/pal-vm/src/wasm_render_gl.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/pal-vm/src/wasm_render_gl.rs
+@@ -0,0 +1,751 @@
++//! WebGL2 渲染后端：把 `FrameScene` 的 DrawCommand 流直接提交 GPU。
++//!
++//! 语义与 desktop 的 `renderer/wgpu_backend.rs` 一一对应：
++//! - 11 种 PAL D3D blend 模式 → glBlendFuncSeparate/blendEquationSeparate
++//!   （因子表照抄 wgpu 的 blend_state()）；
++//! - 纹理按 `SceneTextureId` 缓存，generation 变化才重新上传；
++//! - `smooth_upscale` 需要 LINEAR，每张纹理存 nearest/linear 两份；
++//! - `raster_fx`：顶点改为 local 坐标，transform 矩阵（由 NDC quad 构造）
++//!   在 vertex shader 里映射回 NDC，fragment 再做 uv 波纹；
++//! - `raster_stage`（PAL 全局 FX）：prefix 命令 GPU 画进 FBO，FBO 纹理
++//!   作为全屏 quad 输入 stage fx，再画 suffix —— 不走 CPU 光栅化；
++//! - `sprite_crossfades` 用 CPU composite 生成合成纹理（局部小纹理）。
++//!
++//! 无 CPU 光栅化回退：WebGL2 不可用即报错。
++
++use std::collections::HashMap;
++
++use wasm_bindgen::JsCast;
++use web_sys::{WebGl2RenderingContext as Gl, WebGlBuffer, WebGlFramebuffer, WebGlProgram, WebGlShader, WebGlTexture, WebGlUniformLocation};
++
++use crate::scene::{DrawCommand, FrameScene, SceneTexture, SceneTextureId, SpriteDraw};
++
++const VERTEX_SRC: &str = r#"#version 300 es
++precision highp float;
++in vec2 a_pos;
++in vec2 a_uv;
++in vec4 a_color;
++uniform int u_fx;
++uniform vec4 u_params;
++uniform vec4 u_transform_x;
++uniform vec4 u_transform_y;
++out vec2 v_uv;
++out vec4 v_color;
++
++vec2 wave(vec2 coordinate, float phase) {
++    vec2 c = (coordinate * 512.0 + phase * 512.0) * 0.0019531245343387127 + 0.25;
++    vec2 a = fract(c) * 6.2831854820251465 - 3.1415927410125732;
++    vec2 sq = a * a;
++    vec2 v = sq * -2.5239850742764247e-7 + 2.476090048730839e-5;
++    v = sq * v - 0.001388839678838849;
++    v = sq * v + 0.04166664183139801;
++    v = sq * v - 0.5;
++    return sq * v + 1.0;
++}
++
++void main() {
++    vec2 p = a_pos;
++    if (u_fx == 1) {
++        p = a_pos + wave(a_pos.yx * 0.5, u_params.x) * u_params.yz * 0.1;
++        vec3 point = vec3(p, 1.0);
++        gl_Position = vec4(dot(u_transform_x.xyz, point), dot(u_transform_y.xyz, point), 0.0, 1.0);
++    } else {
++        gl_Position = vec4(a_pos, 0.0, 1.0);
++    }
++    v_uv = a_uv;
++    v_color = a_color;
++}
++"#;
++
++const FRAGMENT_SRC: &str = r#"#version 300 es
++precision highp float;
++precision highp int;
++in vec2 v_uv;
++in vec4 v_color;
++uniform sampler2D u_tex;
++uniform int u_fx;
++uniform vec4 u_params;
++out vec4 out_color;
++
++vec2 wave(vec2 coordinate, float phase) {
++    vec2 c = (coordinate * 512.0 + phase * 512.0) * 0.0019531245343387127 + 0.25;
++    vec2 a = fract(c) * 6.2831854820251465 - 3.1415927410125732;
++    vec2 sq = a * a;
++    vec2 v = sq * -2.5239850742764247e-7 + 2.476090048730839e-5;
++    v = sq * v - 0.001388839678838849;
++    v = sq * v + 0.04166664183139801;
++    v = sq * v - 0.5;
++    return sq * v + 1.0;
++}
++
++void main() {
++    vec2 uv = v_uv;
++    if (u_fx == 1) {
++        uv += wave(uv.yx, u_params.x) * u_params.yz * 0.1;
++    }
++    out_color = texture(u_tex, uv) * v_color;
++}
++"#;
++
++/// 与 `renderer::wgpu_backend::RasterGpuUniforms::new` 相同：由 NDC quad 构造
++/// local→NDC 的仿射行（quad 的 y 已按 GL 语义翻转）。
++fn fx_transform(fx: crate::fx::RasterUniforms, quad: [[f32; 2]; 4]) -> ([f32; 4], [f32; 4], [f32; 4]) {
++    let row = |axis: usize| {
++        [
++            (quad[1][axis] - quad[0][axis]) * 0.5,
++            (quad[0][axis] - quad[3][axis]) * 0.5,
++            (quad[0][axis] + quad[2][axis]) * 0.5,
++            0.0,
++        ]
++    };
++    (
++        [fx.offset, fx.undulate_x, fx.undulate_y, 0.0],
++        row(0),
++        row(1),
++    )
++}
++
++/// wgpu `blend_state(mode)` 的 GL 直译。返回 (equation, src, dst)。
++fn blend_state_for(mode: u32) -> Option<(u32, u32, u32, u32)> {
++    // (color_equation, color_src, color_dst, alpha_equation)
++    const OVER_ALPHA: u32 = Gl::FUNC_ADD;
++    match mode {
++        2 => Some((Gl::FUNC_ADD, Gl::SRC_ALPHA, Gl::ONE, OVER_ALPHA)),
++        3 | 5 => Some((Gl::FUNC_ADD, Gl::ZERO, Gl::SRC_COLOR, OVER_ALPHA)),
++        4 => Some((Gl::FUNC_ADD, Gl::ZERO, Gl::DST_COLOR, OVER_ALPHA)),
++        6 => Some((Gl::FUNC_ADD, Gl::ONE_MINUS_DST_COLOR, Gl::ONE, OVER_ALPHA)),
++        7 => Some((Gl::MIN, Gl::ONE, Gl::ONE, OVER_ALPHA)),
++        8 => Some((Gl::MAX, Gl::ONE, Gl::ONE, OVER_ALPHA)),
++        9 => Some((Gl::FUNC_ADD, Gl::ONE, Gl::ONE, OVER_ALPHA)),
++        10 => Some((Gl::FUNC_REVERSE_SUBTRACT, Gl::ONE, Gl::ONE, OVER_ALPHA)),
++        11 => None,
++        _ => Some((Gl::FUNC_ADD, Gl::SRC_ALPHA, Gl::ONE_MINUS_SRC_ALPHA, OVER_ALPHA)),
++    }
++}
++
++fn apply_blend(ctx: &Gl, mode: u32) {
++    match blend_state_for(mode) {
++        None => ctx.disable(Gl::BLEND),
++        Some((equation, src, dst, alpha_equation)) => {
++            ctx.enable(Gl::BLEND);
++            ctx.blend_equation_separate(equation, alpha_equation);
++            ctx.blend_func_separate(src, dst, Gl::SRC_ALPHA, Gl::ONE_MINUS_SRC_ALPHA);
++        }
++    }
++}
++
++struct GlTex {
++    nearest: WebGlTexture,
++    linear: WebGlTexture,
++    generation: u64,
++    width: u32,
++    height: u32,
++}
++
++struct StageTarget {
++    framebuffer: WebGlFramebuffer,
++    texture: WebGlTexture,
++    width: u32,
++    height: u32,
++}
++
++enum TexBind {
++    Id(u64, bool),
++    White,
++    StageTexture,
++}
++
++struct DrawSpanGl {
++    binding: TexBind,
++    mode: u32,
++    first_vertex: u32,
++    count: u32,
++    fx: Option<([f32; 4], [f32; 4], [f32; 4])>,
++}
++
++pub struct GlRenderer {
++    ctx: Gl,
++    vbo: WebGlBuffer,
++    white: WebGlTexture,
++    stage: Option<StageTarget>,
++    textures: HashMap<u64, GlTex>,
++    loc_tex: Option<WebGlUniformLocation>,
++    loc_fx: Option<WebGlUniformLocation>,
++    loc_params: Option<WebGlUniformLocation>,
++    loc_tx: Option<WebGlUniformLocation>,
++    loc_ty: Option<WebGlUniformLocation>,
++}
++
++impl GlRenderer {
++    /// `webgl2` 不可用时返回 Err —— 不做 CPU 回退，直接暴露错误。
++    pub fn new(canvas: &web_sys::HtmlCanvasElement) -> Result<Self, wasm_bindgen::JsValue> {
++        let options = js_sys::Object::new();
++        js_sys::Reflect::set(&options, &"alpha".into(), &false.into())?;
++        js_sys::Reflect::set(&options, &"antialias".into(), &false.into())?;
++        js_sys::Reflect::set(&options, &"preserveDrawingBuffer".into(), &false.into())?;
++        let ctx = canvas
++            .get_context_with_context_options("webgl2", &options)?
++            .ok_or_else(|| wasm_bindgen::JsValue::from_str("WebGL2 unavailable on this canvas"))?
++            .dyn_into::<Gl>()
++            .map_err(|_| wasm_bindgen::JsValue::from_str("context is not WebGL2"))?;
++
++        let compile = |kind: u32, src: &str| -> Result<WebGlShader, wasm_bindgen::JsValue> {
++            let shader = ctx
++                .create_shader(kind)
++                .ok_or_else(|| wasm_bindgen::JsValue::from_str("create_shader returned null"))?;
++            ctx.shader_source(&shader, src);
++            ctx.compile_shader(&shader);
++            if ctx
++                .get_shader_parameter(&shader, Gl::COMPILE_STATUS)
++                .as_bool()
++                .unwrap_or(false)
++            {
++                Ok(shader)
++            } else {
++                let log = ctx.get_shader_info_log(&shader).unwrap_or_default();
++                Err(wasm_bindgen::JsValue::from_str(&format!(
++                    "shader compile failed: {log}"
++                )))
++            }
++        };
++        let vs = compile(Gl::VERTEX_SHADER, VERTEX_SRC)?;
++        let fs = compile(Gl::FRAGMENT_SHADER, FRAGMENT_SRC)?;
++        let program = ctx
++            .create_program()
++            .ok_or_else(|| wasm_bindgen::JsValue::from_str("create_program returned null"))?;
++        ctx.attach_shader(&program, &vs);
++        ctx.attach_shader(&program, &fs);
++        ctx.link_program(&program);
++        if !ctx
++            .get_program_parameter(&program, Gl::LINK_STATUS)
++            .as_bool()
++            .unwrap_or(false)
++        {
++            let log = ctx.get_program_info_log(&program).unwrap_or_default();
++            return Err(wasm_bindgen::JsValue::from_str(&format!(
++                "program link failed: {log}"
++            )));
++        }
++        ctx.use_program(Some(&program));
++
++        let vbo = ctx
++            .create_buffer()
++            .ok_or_else(|| wasm_bindgen::JsValue::from_str("create_buffer returned null"))?;
++        ctx.bind_buffer(Gl::ARRAY_BUFFER, Some(&vbo));
++        let (a_pos, a_uv, a_color) = (
++            attrib(&ctx, &program, "a_pos")?,
++            attrib(&ctx, &program, "a_uv")?,
++            attrib(&ctx, &program, "a_color")?,
++        );
++        // stride = 8 floats: pos(2) uv(2) color(4)
++        ctx.enable_vertex_attrib_array(a_pos);
++        ctx.vertex_attrib_pointer_with_f64(a_pos, 2, Gl::FLOAT, false, 32, 0.0);
++        ctx.enable_vertex_attrib_array(a_uv);
++        ctx.vertex_attrib_pointer_with_f64(a_uv, 2, Gl::FLOAT, false, 32, 8.0);
++        ctx.enable_vertex_attrib_array(a_color);
++        ctx.vertex_attrib_pointer_with_f64(a_color, 4, Gl::FLOAT, false, 32, 16.0);
++
++        let white = upload_single(&ctx, 1, 1, &[255, 255, 255, 255], Gl::NEAREST)?;
++
++        ctx.disable(Gl::DEPTH_TEST);
++        ctx.disable(Gl::CULL_FACE);
++
++        Ok(Self {
++            loc_tex: ctx.get_uniform_location(&program, "u_tex"),
++            loc_fx: ctx.get_uniform_location(&program, "u_fx"),
++            loc_params: ctx.get_uniform_location(&program, "u_params"),
++            loc_tx: ctx.get_uniform_location(&program, "u_transform_x"),
++            loc_ty: ctx.get_uniform_location(&program, "u_transform_y"),
++            ctx,
++            vbo,
++            white,
++            stage: None,
++            textures: HashMap::new(),
++        })
++    }
++
++    fn sync_textures(&mut self, scene: &FrameScene) {
++        let live: std::collections::HashSet<u64> =
++            scene.textures.iter().map(|t| t.id.0).collect();
++        self.textures.retain(|id, _| live.contains(id));
++        for texture in &scene.textures {
++            let needs_upload = self.textures.get(&texture.id.0).is_none_or(|cached| {
++                cached.generation != texture.generation
++                    || cached.width != texture.width
++                    || cached.height != texture.height
++            });
++            if !needs_upload {
++                continue;
++            }
++            if texture.width == 0 || texture.height == 0 {
++                continue;
++            }
++            let expected = texture.width as usize * texture.height as usize * 4;
++            if texture.pixels.len() != expected {
++                log::warn!(
++                    "[trace-gl] texture {:?}: {} bytes, expected {}",
++                    texture.id,
++                    texture.pixels.len(),
++                    expected
++                );
++                continue;
++            }
++            let nearest =
++                upload_single(&self.ctx, texture.width, texture.height, &texture.pixels, Gl::NEAREST);
++            let linear =
++                upload_single(&self.ctx, texture.width, texture.height, &texture.pixels, Gl::LINEAR);
++            if let (Ok(nearest), Ok(linear)) = (nearest, linear) {
++                self.textures.insert(
++                    texture.id.0,
++                    GlTex {
++                        nearest,
++                        linear,
++                        generation: texture.generation,
++                        width: texture.width,
++                        height: texture.height,
++                    },
++                );
++            }
++        }
++    }
++
++    /// 提交整帧。canvas.width/height 由调用方保证与 logical 一致。
++    pub fn render(&mut self, scene: &FrameScene) {
++        let width = scene.logical_width.max(1);
++        let height = scene.logical_height.max(1);
++        self.ctx.viewport(0, 0, width as i32, height as i32);
++        let cc = scene.clear_color;
++        self.ctx.clear_color(cc[0].clamp(0.0, 1.0) as f32, cc[1].clamp(0.0, 1.0) as f32, cc[2].clamp(0.0, 1.0) as f32, 1.0_f32);
++        self.ctx.clear(Gl::COLOR_BUFFER_BIT);
++        self.ctx.active_texture(Gl::TEXTURE0);
++        self.ctx.uniform1i(self.loc_tex.as_ref(), 0);
++
++        self.sync_textures(scene);
++
++        let surface = [width, height];
++        // raster_stage：prefix GPU 画进 FBO，stage quad 带 fx，suffix 继续。
++        let split = match scene.raster_stage {
++            Some(stage) => scene
++                .commands
++                .iter()
++                .position(|command| match command {
++                    DrawCommand::Sprite(sprite) => sprite.priority > stage.priority,
++                    DrawCommand::SolidQuad(_) => true,
++                })
++                .unwrap_or(scene.commands.len()),
++            None => scene.commands.len(),
++        };
++        let has_stage = split < scene.commands.len();
++
++        if has_stage {
++            self.ensure_stage_target(width, height);
++            self.ctx.bind_framebuffer(Gl::FRAMEBUFFER, self.stage.as_ref().map(|s| &s.framebuffer));
++            self.ctx.viewport(0, 0, width as i32, height as i32);
++            self.ctx.clear_color(0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32);
++            self.ctx.clear(Gl::COLOR_BUFFER_BIT);
++            let mut prefix_vertices: Vec<f32> = Vec::with_capacity(split * 48);
++            let mut prefix_draws: Vec<DrawSpanGl> = Vec::new();
++            for command in &scene.commands[..split] {
++                self.emit(command, scene, &mut prefix_vertices, &mut prefix_draws, surface);
++            }
++            self.flush_draws(&mut prefix_vertices, &mut prefix_draws);
++
++            // 主画面：清屏 → stage 全屏 fx quad → suffix。
++            self.ctx.bind_framebuffer(Gl::FRAMEBUFFER, None);
++            self.ctx.viewport(0, 0, width as i32, height as i32);
++            let cc = scene.clear_color;
++            self.ctx.clear_color(cc[0].clamp(0.0, 1.0) as f32, cc[1].clamp(0.0, 1.0) as f32, cc[2].clamp(0.0, 1.0) as f32, 1.0_f32);
++            self.ctx.clear(Gl::COLOR_BUFFER_BIT);
++
++            let mut vertices: Vec<f32> = Vec::new();
++            let mut draws: Vec<DrawSpanGl> = Vec::new();
++            let ndc_full = [[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]];
++            let fx = scene.raster_stage.map(|stage| {
++                fx_transform(
++                    stage.uniforms,
++                    ndc_full,
++                )
++            });
++            let first = vertices.len() / 8;
++            for index in [0usize, 1, 2, 0, 2, 3] {
++                let (position, uv) = (ndc_full[index], ndc_local_uv(index));
++                vertices.extend_from_slice(&position);
++                vertices.extend_from_slice(&uv);
++                vertices.extend_from_slice(&[1.0_f32, 1.0, 1.0, 1.0]);
++            }
++            draws.push(DrawSpanGl {
++                binding: TexBind::StageTexture,
++                mode: 1,
++                first_vertex: first as u32,
++                count: 6,
++                fx,
++            });
++            for command in &scene.commands[split..] {
++                self.emit(command, scene, &mut vertices, &mut draws, surface);
++            }
++            self.flush_draws(&mut vertices, &mut draws);
++            return;
++        }
++
++        let mut vertices: Vec<f32> = Vec::with_capacity(scene.commands.len() * 48);
++        let mut draws: Vec<DrawSpanGl> = Vec::new();
++        for command in &scene.commands {
++            self.emit(command, scene, &mut vertices, &mut draws, surface);
++        }
++        self.flush_draws(&mut vertices, &mut draws);
++    }
++
++    fn ensure_stage_target(&mut self, width: u32, height: u32) {
++        let rebuild = match &self.stage {
++            Some(stage) => stage.width != width || stage.height != height,
++            None => true,
++        };
++        if !rebuild {
++            return;
++        }
++        let texture = upload_empty(&self.ctx, width, height)
++            .expect("stage target texture");
++        let framebuffer = self
++            .ctx
++            .create_framebuffer()
++            .expect("stage framebuffer");
++        self.ctx.bind_framebuffer(Gl::FRAMEBUFFER, Some(&framebuffer));
++        self.ctx.framebuffer_texture_2d(
++            Gl::FRAMEBUFFER,
++            Gl::COLOR_ATTACHMENT0,
++            Gl::TEXTURE_2D,
++            Some(&texture),
++            0,
++        );
++        self.ctx.bind_framebuffer(Gl::FRAMEBUFFER, None);
++        self.stage = Some(StageTarget {
++            framebuffer,
++            texture,
++            width,
++            height,
++        });
++    }
++
++    fn emit(
++        &mut self,
++        command: &DrawCommand,
++        scene: &FrameScene,
++        vertices: &mut Vec<f32>,
++        draws: &mut Vec<DrawSpanGl>,
++        surface: [u32; 2],
++    ) {
++        match command {
++            DrawCommand::Sprite(sprite) => {
++                if !sprite.dst.is_drawable() || !sprite.src.is_drawable() {
++                    return;
++                }
++                if let Some(fade) = scene
++                    .sprite_crossfades
++                    .iter()
++                    .find(|fade| fade.output == sprite.texture_id)
++                {
++                    let find = |id: SceneTextureId| {
++                        scene
++                            .textures
++                            .iter()
++                            .find(|texture| texture.id == id)
++                            .cloned()
++                    };
++                    if let Some((draw, texture)) =
++                        fade.composite(sprite, surface[0], surface[1], find)
++                    {
++                        self.upload_runtime_texture(&texture);
++                        draw_sprite(vertices, draws, &draw, &self.textures, surface);
++                    }
++                    return;
++                }
++                draw_sprite(vertices, draws, sprite, &self.textures, surface);
++            }
++            DrawCommand::SolidQuad(quad) => {
++                if !quad.dst.is_drawable() {
++                    return;
++                }
++                push_quad(
++                    vertices,
++                    draws,
++                    &quad.dst,
++                    surface,
++                    [0.0, 0.0, 1.0, 1.0],
++                    quad.color,
++                    None,
++                    1,
++                    TexBind::White,
++                );
++            }
++        }
++    }
++
++    fn upload_runtime_texture(&mut self, texture: &SceneTexture) {
++        if texture.width == 0 || texture.height == 0 {
++            return;
++        }
++        let nearest =
++            upload_single(&self.ctx, texture.width, texture.height, &texture.pixels, Gl::NEAREST);
++        let linear =
++            upload_single(&self.ctx, texture.width, texture.height, &texture.pixels, Gl::LINEAR);
++        if let (Ok(nearest), Ok(linear)) = (nearest, linear) {
++            self.textures.insert(
++                texture.id.0,
++                GlTex {
++                    nearest,
++                    linear,
++                    generation: texture.generation,
++                    width: texture.width,
++                    height: texture.height,
++                },
++            );
++        }
++    }
++
++    fn flush_draws(&mut self, vertices: &mut Vec<f32>, draws: &mut Vec<DrawSpanGl>) {
++        if vertices.is_empty() {
++            draws.clear();
++            return;
++        }
++        let ctx = &self.ctx;
++        ctx.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.vbo));
++        let byte_len = vertices.len() * 4;
++        let bytes: &[u8] = unsafe {
++            std::slice::from_raw_parts(vertices.as_ptr() as *const u8, byte_len)
++        };
++        ctx.buffer_data_with_u8_array(Gl::ARRAY_BUFFER, bytes, Gl::DYNAMIC_DRAW);
++
++        for span in draws.iter() {
++            apply_blend(ctx, span.mode);
++            match &span.binding {
++                TexBind::Id(id, smooth) => {
++                    if let Some(cached) = self.textures.get(id) {
++                        ctx.bind_texture(
++                            Gl::TEXTURE_2D,
++                            Some(if *smooth { &cached.linear } else { &cached.nearest }),
++                        );
++                    }
++                }
++                TexBind::White => {
++                    ctx.bind_texture(Gl::TEXTURE_2D, Some(&self.white));
++                }
++                TexBind::StageTexture => {
++                    if let Some(stage) = &self.stage {
++                        ctx.bind_texture(Gl::TEXTURE_2D, Some(&stage.texture));
++                    }
++                }
++            }
++            if let Some((params, tx, ty)) = &span.fx {
++                ctx.uniform1i(self.loc_fx.as_ref(), 1);
++                ctx.uniform4fv_with_f32_array(self.loc_params.as_ref(), &mut params.clone());
++                ctx.uniform4fv_with_f32_array(self.loc_tx.as_ref(), &mut tx.clone());
++                ctx.uniform4fv_with_f32_array(self.loc_ty.as_ref(), &mut ty.clone());
++            } else {
++                ctx.uniform1i(self.loc_fx.as_ref(), 0);
++            }
++            ctx.draw_arrays(Gl::TRIANGLES, span.first_vertex as i32, span.count as i32);
++        }
++        ctx.uniform1i(self.loc_fx.as_ref(), 0);
++        vertices.clear();
++        draws.clear();
++    }
++}
++
++fn ndc_local_uv(index: usize) -> [f32; 2] {
++    // 全屏 fx quad 的 uv 与顶点角一一对应（四角 0/1）。
++    match index {
++        0 => [0.0, 0.0],
++        1 => [1.0, 0.0],
++        2 => [1.0, 1.0],
++        _ => [0.0, 1.0],
++    }
++}
++
++fn attrib(ctx: &Gl, program: &WebGlProgram, name: &str) -> Result<u32, wasm_bindgen::JsValue> {
++    let location = ctx.get_attrib_location(program, name);
++    if location >= 0 {
++        Ok(location as u32)
++    } else {
++        Err(wasm_bindgen::JsValue::from_str(&format!(
++            "attribute {name} not found"
++        )))
++    }
++}
++
++fn draw_sprite(
++    vertices: &mut Vec<f32>,
++    draws: &mut Vec<DrawSpanGl>,
++    sprite: &SpriteDraw,
++    textures: &HashMap<u64, GlTex>,
++    surface: [u32; 2],
++) {
++    let Some(cached) = textures.get(&sprite.texture_id.0) else {
++        return;
++    };
++    let blend_state = sprite.effective_blend_state();
++    let modulation = blend_state.modulation(sprite.color);
++    let src_w = sprite.src.w * cached.width as f32;
++    let src_h = sprite.src.h * cached.height as f32;
++    let smooth = sprite.raster_fx.is_none()
++        && sprite.smooth_upscale
++        && (sprite.dst.w > src_w * 1.1 || sprite.dst.h > src_h * 1.1);
++    let mut uvs = [sprite.src.x, sprite.src.y, sprite.src.w, sprite.src.h];
++    if smooth && uvs != [0.0, 0.0, 1.0, 1.0] {
++        // 半纹素内缩，避免相邻动画 cell 线性采样渗色（照抄 wgpu sprite_sampling）。
++        let inset_u = (0.5 / cached.width as f32).min(sprite.src.w * 0.25);
++        let inset_v = (0.5 / cached.height as f32).min(sprite.src.h * 0.25);
++        uvs[0] += inset_u;
++        uvs[1] += inset_v;
++        uvs[2] -= inset_u * 2.0;
++        uvs[3] -= inset_v * 2.0;
++    }
++    let mode = blend_state.pipeline_index(sprite.render_mode) as u32;
++    let fx = sprite.raster_fx.map(|fx| {
++        let quad = sprite.quad(false).map(|[x, y]| {
++            [
++                x / surface[0] as f32 * 2.0 - 1.0,
++                1.0 - y / surface[1] as f32 * 2.0,
++            ]
++        });
++        fx_transform(fx, quad)
++    });
++    // fx 时顶点用 local 坐标（vertex shader 的 transform 矩阵负责映射到 NDC）。
++    let corners: [[f32; 2]; 4] = if fx.is_some() {
++        [[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]]
++    } else {
++        clip_quad(&sprite.dst, surface)
++    };
++    let (u0, v0) = (uvs[0], uvs[1]);
++    let (u1, v1) = (uvs[0] + uvs[2], uvs[1] + uvs[3]);
++    let corners_uv = [
++        (corners[0], [u0, v0]),
++        (corners[1], [u1, v0]),
++        (corners[2], [u1, v1]),
++        (corners[3], [u0, v1]),
++    ];
++    let first = vertices.len() / 8;
++    for index in [0usize, 1, 2, 0, 2, 3] {
++        let (position, uv) = corners_uv[index];
++        vertices.extend_from_slice(&position);
++        vertices.extend_from_slice(&uv);
++        vertices.extend_from_slice(&modulation);
++    }
++    draws.push(DrawSpanGl {
++        binding: TexBind::Id(sprite.texture_id.0, smooth),
++        mode,
++        first_vertex: first as u32,
++        count: 6,
++        fx,
++    });
++}
++
++/// 矩形四角 → NDC（y 翻转），与 wgpu 的 clip 映射一致。
++fn clip_quad(dst: &crate::scene::RectF, surface: [u32; 2]) -> [[f32; 2]; 4] {
++    let map = |x: f32, y: f32| {
++        [
++            x / surface[0] as f32 * 2.0 - 1.0,
++            1.0 - y / surface[1] as f32 * 2.0,
++        ]
++    };
++    [
++        map(dst.x, dst.y),
++        map(dst.x + dst.w, dst.y),
++        map(dst.x + dst.w, dst.y + dst.h),
++        map(dst.x, dst.y + dst.h),
++    ]
++}
++
++#[allow(clippy::too_many_arguments)]
++fn push_quad(
++    vertices: &mut Vec<f32>,
++    draws: &mut Vec<DrawSpanGl>,
++    dst: &crate::scene::RectF,
++    surface: [u32; 2],
++    uvs: [f32; 4],
++    color: [f32; 4],
++    fx: Option<([f32; 4], [f32; 4], [f32; 4])>,
++    mode: u32,
++    binding: TexBind,
++) {
++    let corners = clip_quad(dst, surface);
++    let (u0, v0) = (uvs[0], uvs[1]);
++    let (u1, v1) = (uvs[0] + uvs[2], uvs[1] + uvs[3]);
++    let corners_uv = [
++        (corners[0], [u0, v0]),
++        (corners[1], [u1, v0]),
++        (corners[2], [u1, v1]),
++        (corners[3], [u0, v1]),
++    ];
++    let color = [
++        color[0].clamp(0.0, 1.0),
++        color[1].clamp(0.0, 1.0),
++        color[2].clamp(0.0, 1.0),
++        color[3].clamp(0.0, 1.0),
++    ];
++    let first = vertices.len() / 8;
++    for index in [0usize, 1, 2, 0, 2, 3] {
++        let (position, uv) = corners_uv[index];
++        vertices.extend_from_slice(&position);
++        vertices.extend_from_slice(&uv);
++        vertices.extend_from_slice(&color);
++    }
++    draws.push(DrawSpanGl {
++        binding,
++        mode,
++        first_vertex: first as u32,
++        count: 6,
++        fx,
++    });
++}
++
++fn upload_single(
++    ctx: &Gl,
++    width: u32,
++    height: u32,
++    pixels: &[u8],
++    filter: u32,
++) -> Result<WebGlTexture, wasm_bindgen::JsValue> {
++    let texture = ctx
++        .create_texture()
++        .ok_or_else(|| wasm_bindgen::JsValue::from_str("create_texture returned null"))?;
++    ctx.bind_texture(Gl::TEXTURE_2D, Some(&texture));
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, filter as i32);
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, filter as i32);
++    ctx.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
++        Gl::TEXTURE_2D,
++        0,
++        Gl::RGBA as i32,
++        width as i32,
++        height as i32,
++        0,
++        Gl::RGBA,
++        Gl::UNSIGNED_BYTE,
++        Some(pixels),
++    )?;
++    Ok(texture)
++}
++
++fn upload_empty(ctx: &Gl, width: u32, height: u32) -> Result<WebGlTexture, wasm_bindgen::JsValue> {
++    let texture = ctx
++        .create_texture()
++        .ok_or_else(|| wasm_bindgen::JsValue::from_str("create_texture returned null"))?;
++    ctx.bind_texture(Gl::TEXTURE_2D, Some(&texture));
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
++    ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::LINEAR as i32);
++    ctx.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_i32(
++        Gl::TEXTURE_2D,
++        0,
++        Gl::RGBA as i32,
++        width as i32,
++        height as i32,
++        0,
++        Gl::RGBA,
++        Gl::UNSIGNED_BYTE,
++        0,
++    )?;
++    Ok(texture)
++}
+--- a/crates/pal-vm/src/wasm_entry.rs	2026-12-05 12:52:16
++++ b/crates/pal-vm/src/wasm_entry.rs	2026-12-05 13:24:07
+@@ -8,9 +8,8 @@
+ use js_sys::Function;
+ use pal_asset::Nls;
+ use wasm_bindgen::prelude::*;
+-use wasm_bindgen::Clamped;
+ use wasm_bindgen::JsCast;
+-use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData, KeyboardEvent, MouseEvent};
++use web_sys::{HtmlCanvasElement, KeyboardEvent, MouseEvent};
+ 
+ use crate::app::build_engine;
+ use crate::audio::AudioConfig;
+@@ -127,7 +126,7 @@
+ struct WasmPlayer {
+     engine: crate::Engine,
+     canvas: HtmlCanvasElement,
+-    context: CanvasRenderingContext2d,
++    renderer: crate::wasm_render_gl::GlRenderer,
+     last_frame_ms: Option<f64>,
+ }
+ 
+@@ -146,11 +145,8 @@
+         }
+ 
+         let canvas = lookup_canvas(&canvas_id)?;
+-        let context = canvas
+-            .get_context("2d")?
+-            .ok_or_else(|| JsValue::from_str("2D canvas context is unavailable"))?
+-            .dyn_into::<CanvasRenderingContext2d>()
+-            .map_err(|_| JsValue::from_str("canvas context is not 2D"))?;
++        // 纯 GPU 路线：WebGL2 不可用即报错，不保留 CPU 光栅化回退。
++        let renderer = crate::wasm_render_gl::GlRenderer::new(&canvas)?;
+ 
+         let mut engine = build_engine(&{
+             let mut config = SenaConfig {
+@@ -178,7 +174,7 @@
+         let player = Rc::new(RefCell::new(Self {
+             engine,
+             canvas,
+-            context,
++            renderer,
+             last_frame_ms: None,
+         }));
+         attach_input_handlers(&player)?;
+@@ -200,30 +196,22 @@
+             .map_err(|e| JsValue::from_str(&format!("engine step: {e:#}")))?;
+         let after_update = js_sys::Date::now();
+ 
+-        let rgba = rasterize_scene_rgba(&frame.scene);
+-        let after_rasterize = js_sys::Date::now();
+-
+         if self.canvas.width() != frame.scene.logical_width
+             || self.canvas.height() != frame.scene.logical_height
+         {
+             self.canvas.set_width(frame.scene.logical_width);
+             self.canvas.set_height(frame.scene.logical_height);
+         }
+-        let data = ImageData::new_with_u8_clamped_array_and_sh(
+-            Clamped(&rgba),
+-            frame.scene.logical_width,
+-            frame.scene.logical_height,
+-        )?;
+-        self.context.put_image_data(&data, 0.0, 0.0)?;
++        // 纯 GPU 提交：纹理同步 + DrawCommand 流，CPU 不做任何像素混合。
++        self.renderer.render(&frame.scene);
+         let after_present = js_sys::Date::now();
+ 
+         FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+         let update_us = ((after_update - frame_start) * 1000.0) as u64;
+-        let rasterize_us = ((after_rasterize - after_update) * 1000.0) as u64;
+-        let present_us = ((after_present - after_rasterize) * 1000.0) as u64;
++        let present_us = ((after_present - after_update) * 1000.0) as u64;
+         let total_us = ((after_present - frame_start) * 1000.0) as u64;
+         FRAME_ACC_UPDATE.fetch_add(update_us, Ordering::Relaxed);
+-        FRAME_ACC_RASTER.fetch_add(rasterize_us, Ordering::Relaxed);
++        FRAME_ACC_RASTER.fetch_add(0, Ordering::Relaxed);
+         FRAME_ACC_PRESENT.fetch_add(present_us, Ordering::Relaxed);
+         FRAME_ACC_TOTAL.fetch_add(total_us, Ordering::Relaxed);
+         let seq = FRAME_SEQ.load(Ordering::Relaxed);
+@@ -232,22 +220,19 @@
+         if trace_requested("frame") || seq % 120 == 0 || (slow_frame && seq % 30 == 0) {
+             if seq % 120 == 0 && !trace_requested("frame") {
+                 let acc_u = FRAME_ACC_UPDATE.swap(0, Ordering::Relaxed);
+-                let acc_r = FRAME_ACC_RASTER.swap(0, Ordering::Relaxed);
+                 let acc_p = FRAME_ACC_PRESENT.swap(0, Ordering::Relaxed);
+                 let acc_t = FRAME_ACC_TOTAL.swap(0, Ordering::Relaxed);
+                 log::debug!(
+-                    "[trace-frame] avg over 120: update={:.1}ms rasterize={:.1}ms put={:.1}ms total={:.1}ms",
++                    "[trace-frame] avg over 120: update={:.1}ms gpu_submit={:.1}ms total={:.1}ms",
+                     acc_u as f64 / 120_000.0,
+-                    acc_r as f64 / 120_000.0,
+                     acc_p as f64 / 120_000.0,
+                     acc_t as f64 / 120_000.0
+                 );
+             } else {
+                 log::debug!(
+-                    "[trace-frame] #{} update={:.1}ms rasterize={:.1}ms put={:.1}ms total={:.1}ms",
++                    "[trace-frame] #{} update={:.1}ms gpu_submit={:.1}ms total={:.1}ms",
+                     seq,
+                     update_us as f64 / 1000.0,
+-                    rasterize_us as f64 / 1000.0,
+                     present_us as f64 / 1000.0,
+                     total_us as f64 / 1000.0
+                 );
+--- a/crates/pal-vm/Cargo.toml
++++ b/crates/pal-vm/Cargo.toml
+@@ -99,6 +99,13 @@ console_error_panic_hook = "0.1"
+ js-sys = "0.3"
+ wasm-bindgen = "0.2"
+ web-sys = { version = "0.3", features = [
++    "WebGl2RenderingContext",
++    "WebGlProgram",
++    "WebGlShader",
++    "WebGlBuffer",
++    "WebGlTexture",
++    "WebGlFramebuffer",
++    "WebGlUniformLocation",
+     "CanvasRenderingContext2d",
+     "console",
+     "Document",
+--- a/crates/pal-vm/src/lib.rs
++++ b/crates/pal-vm/src/lib.rs
+@@ -38,6 +38,7 @@ pub mod task;
+ 
+ #[cfg(all(feature = "desktop", target_arch = "wasm32", target_os = "unknown"))]
+ pub mod wasm_entry;
++pub mod wasm_render_gl;
+ 
+ /// Refuses implausible single allocations so a corrupt size cannot turn into
+ /// an undiagnosable `capacity overflow` on wasm32.
+--- a/crates/pal-vm/src/scene.rs
++++ b/crates/pal-vm/src/scene.rs
+@@ -25,7 +25,7 @@ pub(crate) struct SpriteCrossfade {
+ }
+ 
+ impl SpriteCrossfade {
+-    fn composite(
++    pub(crate) fn composite(
+         &self,
+         draw: &SpriteDraw,
+         width: u32,
