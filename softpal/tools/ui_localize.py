@@ -72,6 +72,7 @@ STRINGS: dict[str, str] = {
 
 # (宽, 高) -> (条数, 标题条是否单独) 依据原图实测
 LAYOUTS: dict[tuple[int, int], tuple[int, bool]] = {
+    (72, 84): (3, False),  # POP_YES / POP_NO：三帧同文的「是 / 否」按钮
     (112, 160): (4, True),
     (200, 160): (4, True),
     (170, 160): (4, True),

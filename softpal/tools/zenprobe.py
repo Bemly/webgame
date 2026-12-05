@@ -89,7 +89,7 @@ window.__bootStatus = () => ({
   err: (document.getElementById("error-text") || {}).textContent || "",
   sena: typeof globalThis.__sena !== "undefined",
 });
-return "hooked";
+window.__perf.search = location.search; return "hooked search=" + location.search;
 """
 
 CLICK_JS = r"""
@@ -315,6 +315,21 @@ def main() -> None:
                     log(f"screenshot {name}")
             except Exception as e:
                 log(f"screenshot fail: {str(e)[:150]}")
+
+        if click_secs <= 0:
+            # 无点击观察模式：每 3 秒拉一次日志，不丢失早期输出。
+            observe_end = time.time() + 60.0
+            while time.time() < observe_end:
+                time.sleep(3.0)
+                try:
+                    logs = m.send("WebDriver:ExecuteScript", {
+                        "script": "const L=window.__logs||[]; window.__logs=[]; return L;", "args": []})
+                    for ts, lvl, line in logs.get("value", []):
+                        log_file.write(f"[+{ts}ms] [{lvl}] {line}\n")
+                    log_file.flush()
+                except RuntimeError:
+                    pass
+            snap("shot-noclick-boot.png")
 
         # 点击推进 + 增量拉日志
         n = 0

@@ -46,9 +46,35 @@ def premul_zero(a):
 def encode_avif(arr):
     b = io.BytesIO()
     Image.fromarray(arr.astype("uint8"), "RGBA").save(
-        b, "AVIF", quality=60, alpha_quality=80, speed=4
+        b, "AVIF", quality=70, alpha_quality=100, speed=4
     )
     return b.getvalue()
+
+
+def bleed_transparent(rgba):
+    """把 alpha<128 的像素 RGB 改成最近不透明像素的颜色。
+
+    AVIF 有损编码会把透明区的 RGB 压成 0（黑），线性采样和压缩扩散时这层黑会
+    渗到有效像素的边缘，形成 1-2px 黑框。先把透明区染成邻近内容色，压缩就不会带黑。
+    """
+    op = rgba[:, :, 3] >= 128
+    if not op.any():
+        return rgba
+    try:
+        from scipy import ndimage  # noqa: PLC0415
+    except ImportError:  # scipy 缺失时退化为 3 轮膨胀扩散
+        out = rgba.copy()
+        for _ in range(3):
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                shifted = np.roll(np.roll(out, dy, axis=0), dx, axis=1)
+                src_op = shifted[:, :, 3] >= 128
+                take = (~(out[:, :, 3] >= 128)) & src_op
+                out[take, :3] = shifted[take, :3]
+        return out
+    idx = ndimage.distance_transform_edt(~op, return_distances=False, return_indices=True)
+    out = rgba.copy()
+    out[:, :, :3] = rgba[tuple(idx)][:, :, :3]
+    return out
 
 
 def dilate(m, it=2):
@@ -128,7 +154,9 @@ def main():
         else:
             try:
                 w, h, buf = load_raw(os.path.join(raw_dir, f"{r['pac']}__{r['name']}.raw"))
-                blob_b = encode_avif(premul_zero(np_from(buf, w, h)))
+                blob_b = encode_avif(
+                    bleed_transparent(premul_zero(np_from(buf, w, h)).astype(np.uint8))
+                )
             except Exception as e:  # noqa: BLE001
                 return r, ds, None, {}, str(e)
             with open(cache_b, "wb") as fh:
@@ -160,9 +188,13 @@ def main():
                 changed = zone & (np.abs(true - base_av).max(axis=2) > 0)
                 m = dilate(changed, 2) & zone
                 a2 = d_raw.copy()
+                # 膨胀出来的那圈本意只是「多覆盖一点」防压缩漏边，颜色必须沿用原图，
+                # 否则这里取到的是 d_raw 透明区的黑像素 —— 那 2px 黑环就是五官黑框的来源。
+                fill = m & ~changed
+                a2[fill, 0:3] = true[fill, 0:3].astype(np.uint8)
                 a2[:, :, 3] = np.where(m, 255, 0)
                 a2 = premul_zero(a2.astype(np.int16))
-                blob = encode_avif(a2)
+                blob = encode_avif(bleed_transparent(a2.astype(np.uint8)))
             except Exception as e:  # noqa: BLE001
                 err = f"{d['name']}: {e}"
                 break

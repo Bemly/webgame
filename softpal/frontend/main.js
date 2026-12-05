@@ -1,6 +1,7 @@
 // 浏览器端 SoftPAL（pal-vm WASM）：纯静态分发 + OPFS 缓存 + 引擎内同步 VFS。
 //
-// 资源链路：static/game.spk（逐条目 zstd 帧）--DecompressionStream('zstd')--> OPFS
+// 资源链路：static/game.spk（逐条目压缩帧）--DecompressionStream--> OPFS
+// 帧格式由 game.json 的 m 字段决定：0 原样、1 zstd、2 brotli（当前默认）。
 // 单文件 game.bin -> blob URL -> 同步 XHR Range（引擎以阻塞方式读取）。
 // 首次访问下载并解压落盘，之后直接用缓存，不再走网络。
 const canvas = document.getElementById("sena-canvas");
@@ -125,12 +126,50 @@ async function writeCacheState(dir, value) {
   await writable.close();
 }
 
+// 帧格式 -> DecompressionStream 的格式名。0 表示原样存储，不需要解码器。
+const CODEC_BY_METHOD = { 1: "zstd", 2: "brotli" };
+
+function decoderFor(method, path) {
+  const format = CODEC_BY_METHOD[method];
+  if (!format) {
+    throw new Error(`未知压缩方法 m=${method}（条目 ${path}），清单与前端版本不匹配`);
+  }
+  try {
+    return new DecompressionStream(format);
+  } catch (err) {
+    throw new Error(
+      `当前浏览器不支持 ${format} 解压（条目 ${path}）：${err.message}\n` +
+      `游戏包用 ${format} 逐条目压缩，需要支持 DecompressionStream('${format}') 的浏览器：` +
+      `Firefox / Zen。Chrome、Edge 目前不支持这两个格式。`
+    );
+  }
+}
+
+/// 开跑前一次性检查清单里用到的所有格式，避免解到一半才炸。
+function assertCodecSupport(manifest) {
+  const needed = new Set();
+  for (const entry of manifest.entries) {
+    const format = CODEC_BY_METHOD[entry.m];
+    if (format) needed.add(format);
+  }
+  for (const format of needed) {
+    try {
+      new DecompressionStream(format);
+    } catch (err) {
+      throw new Error(
+        `游戏包使用 ${format} 压缩，当前浏览器不支持该格式：${err.message}\n` +
+        `请用 Firefox / Zen 打开（Chrome、Edge 暂未支持 Compression Streams 的 brotli/zstd）。`
+      );
+    }
+  }
+}
+
 async function inflateFrame(response, entry) {
   if (entry.m === 0) {
     return new Uint8Array(await response.arrayBuffer());
   }
   if (!response.body) throw new Error(`响应无 body: ${entry.p}`);
-  const reader = response.body.pipeThrough(new DecompressionStream("zstd")).getReader();
+  const reader = response.body.pipeThrough(decoderFor(entry.m, entry.p)).getReader();
   const out = new Uint8Array(entry.n);
   let filled = 0;
   for (;;) {
@@ -601,6 +640,7 @@ function applyManifestNls(manifest) {
 async function boot() {
   try {
     const manifest = await loadManifest();
+    assertCodecSupport(manifest);
     const nls = applyManifestNls(manifest) || nlsSelect.value;
     document.getElementById("game-title").textContent = manifest.title || "Sena Web";
     document.title = `${manifest.title || "Sena"} · 浏览器版`;
