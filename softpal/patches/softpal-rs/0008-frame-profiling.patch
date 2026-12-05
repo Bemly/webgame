@@ -1,0 +1,91 @@
+--- a/crates/pal-vm/src/wasm_entry.rs
++++ b/crates/pal-vm/src/wasm_entry.rs
+@@ -1,7 +1,7 @@
+ #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+ 
+ use std::cell::RefCell;
+-use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ use std::path::PathBuf;
+ use std::rc::Rc;
+ 
+@@ -111,6 +111,13 @@
+ /// 宿主同步的画布旋转角（0/90/180/270）。wasm 单线程，Relaxed 足够。
+ static CANVAS_ROTATION: AtomicU32 = AtomicU32::new(0);
+ 
++/// 帧分段计时（?trace=frame / 每 120 帧汇总）。
++static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
++static FRAME_ACC_UPDATE: AtomicU64 = AtomicU64::new(0);
++static FRAME_ACC_RASTER: AtomicU64 = AtomicU64::new(0);
++static FRAME_ACC_PRESENT: AtomicU64 = AtomicU64::new(0);
++static FRAME_ACC_TOTAL: AtomicU64 = AtomicU64::new(0);
++
+ /// 供宿主设置画布旋转；`pointer_position` 依赖它把视口坐标反变换回画布坐标。
+ #[wasm_bindgen]
+ pub fn sena_set_rotation(degrees: u32) {
+@@ -180,6 +187,7 @@
+     }
+ 
+     fn step(&mut self, timestamp_ms: f64) -> Result<bool, JsValue> {
++        let frame_start = js_sys::Date::now();
+         let dt_ms = self
+             .last_frame_ms
+             .map(|last| (timestamp_ms - last).clamp(1.0, 100.0) as u64)
+@@ -190,7 +198,11 @@
+             .engine
+             .update_with_delta(Duration::from_millis(dt_ms))
+             .map_err(|e| JsValue::from_str(&format!("engine step: {e:#}")))?;
++        let after_update = js_sys::Date::now();
++
+         let rgba = rasterize_scene_rgba(&frame.scene);
++        let after_rasterize = js_sys::Date::now();
++
+         if self.canvas.width() != frame.scene.logical_width
+             || self.canvas.height() != frame.scene.logical_height
+         {
+@@ -203,6 +215,45 @@
+             frame.scene.logical_height,
+         )?;
+         self.context.put_image_data(&data, 0.0, 0.0)?;
++        let after_present = js_sys::Date::now();
++
++        FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
++        let update_us = ((after_update - frame_start) * 1000.0) as u64;
++        let rasterize_us = ((after_rasterize - after_update) * 1000.0) as u64;
++        let present_us = ((after_present - after_rasterize) * 1000.0) as u64;
++        let total_us = ((after_present - frame_start) * 1000.0) as u64;
++        FRAME_ACC_UPDATE.fetch_add(update_us, Ordering::Relaxed);
++        FRAME_ACC_RASTER.fetch_add(rasterize_us, Ordering::Relaxed);
++        FRAME_ACC_PRESENT.fetch_add(present_us, Ordering::Relaxed);
++        FRAME_ACC_TOTAL.fetch_add(total_us, Ordering::Relaxed);
++        let seq = FRAME_SEQ.load(Ordering::Relaxed);
++        // 常态每 120 帧汇总一次；?trace=frame 时逐帧输出。
++        let slow_frame = total_us >= 17_000;
++        if trace_requested("frame") || seq % 120 == 0 || (slow_frame && seq % 30 == 0) {
++            if seq % 120 == 0 && !trace_requested("frame") {
++                let acc_u = FRAME_ACC_UPDATE.swap(0, Ordering::Relaxed);
++                let acc_r = FRAME_ACC_RASTER.swap(0, Ordering::Relaxed);
++                let acc_p = FRAME_ACC_PRESENT.swap(0, Ordering::Relaxed);
++                let acc_t = FRAME_ACC_TOTAL.swap(0, Ordering::Relaxed);
++                log::debug!(
++                    "[trace-frame] avg over 120: update={:.1}ms rasterize={:.1}ms put={:.1}ms total={:.1}ms",
++                    acc_u as f64 / 120_000.0,
++                    acc_r as f64 / 120_000.0,
++                    acc_p as f64 / 120_000.0,
++                    acc_t as f64 / 120_000.0
++                );
++            } else {
++                log::debug!(
++                    "[trace-frame] #{} update={:.1}ms rasterize={:.1}ms put={:.1}ms total={:.1}ms",
++                    seq,
++                    update_us as f64 / 1000.0,
++                    rasterize_us as f64 / 1000.0,
++                    present_us as f64 / 1000.0,
++                    total_us as f64 / 1000.0
++                );
++            }
++        }
++
+         self.engine.input_begin_frame();
+         let terminal = matches!(
+             frame.runtime_status,
