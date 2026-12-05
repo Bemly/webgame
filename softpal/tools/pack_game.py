@@ -178,6 +178,14 @@ def main() -> None:
         files = [(n, path) for n, path in files if not n.lower().endswith(".utf8")]
         text_nls = "utf8"
         print("[pack] 使用 data/TEXT.DAT.utf8（真 Unicode），nls=utf8", flush=True)
+        # Scripts address TEXT.DAT by original-SJIS byte offsets. Ship the
+        # old->new offset table so the engine can translate before reading.
+        offset_table = os.path.join(root, "data", "TEXT.DAT.offsets")
+        if os.path.isfile(offset_table):
+            files.append(("Text.dat.offsets", offset_table))
+            print("[pack] 附带 Text.dat.offsets（原始偏移映射）", flush=True)
+        else:
+            print("[pack] 警告：缺少 TEXT.DAT.offsets，脚本偏移将失效", flush=True)
 
     present = {n.lower() for n, _ in files}
     if "dll/pal.dll" not in present:
