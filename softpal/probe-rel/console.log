@@ -1,0 +1,27 @@
+[13:50:51.314] === launch zen: /Applications/Zen.app/Contents/MacOS/zen --headless -profile /var/folders/bz/gy1yrfsd2_z049k4p84qwyr40000gn/T/zen-probe-kcp1r3qr -no-remote --marionette about:blank
+[13:50:52.380] marionette hello: {'applicationType': 'gecko', 'marionetteProtocol': 3}
+[13:50:54.737] session ok
+[13:50:54.844] navigating http://127.0.0.1:8124/
+[13:50:55.895] hook: hooked
+[13:50:57.901] boot status: 进入游戏…
+[+2663ms] [log] [WARN] pal_vm::config: SYSTEM.INI does not decode as Utf8 (INI NLS decode failed (Utf8): failed to decode bytes as utf-8); read as the engine's Shift-Jis
+[+2714ms] [log] [WARN] pal_vm::runtime: [trace-text] PAL bitmap font "default_font.DAT" is invalid: font data has no complete lookup table and metrics footer
+[+2902ms] [log] [WARN] pal_vm::runtime: [trace-assets] openfile name="" failed: asset name is empty
+[+2903ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0012_0059.is_touch pc=0x00058BE8 argc=0 args=[] -> 0
+[+2903ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0012_005B.? pc=0x00058CF0 argc=1 args=[0] -> 0
+[+2903ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0002_002F.? pc=0x00058D58 argc=3 args=[1, 0, 1] -> 0
+[+2922ms] [log] [WARN] pal_vm::runtime::font_resource: [trace-font] font resource "" failed: asset not found: .dat
+[+2923ms] [log] [WARN] pal_vm::runtime::font_resource: [trace-font] font resource "" failed: asset not found: .pgd
+[+2923ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_000E_0018.? pc=0x00054E40 argc=5 args=[0, 0, 0, 64, 1] -> 0
+[13:50:57.905] boot ok
+[13:50:57.905] boot_ok=True
+[13:51:00.448] screenshot shot-title.png
+[13:51:02.866] click #5: clicked
+[13:51:08.899] click #10: clicked
+[+12515ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0012_005A.? pc=0x000815B0 argc=8 args=[10287, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455] -> 0
+[+13599ms] [log] [WARN] pal_vm::runtime: [trace-audio] open category=13 slot=8 name="里奥斯" failed: asset not found: 里奥斯.mix
+[+15299ms] [log] [WARN] pal_vm::runtime: [trace-button] btn_set group=0 index=9 name="MAIN_BTN_PREV" open failed: asset not found: MAIN_BTN_PREV.pgd
+[+15299ms] [log] [WARN] pal_vm::runtime: [trace-button] btn_set group=0 index=10 name="MAIN_BTN_NEXT" open failed: asset not found: MAIN_BTN_NEXT.pgd
+[13:51:14.933] click #15: clicked
+[13:51:18.554] clicks done n=17
+[13:51:18.559] perf: slowframes=50 p50=50ms p90=100ms max=421ms longtasks=0 spkRanges=16 zstd=ok

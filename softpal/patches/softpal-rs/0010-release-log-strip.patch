@@ -1,0 +1,15 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -21,7 +21,10 @@ wgpu = "=30.0.1"
+ winit = { version = "0.30", features = ["android-native-activity"] }
+ pollster = "0.4"
+ bytemuck = { version = "1.23", features = ["derive"] }
+-log = "0.4"
++# release_max_level_warn: strip all debug!/trace!/info! calls (and their
++# format strings) at compile time in release builds. No runtime cost, no
++# verbose logs shipped in the wasm.
++log = { version = "0.4", features = ["release_max_level_warn"] }
+ env_logger = "0.11"
+ kira = { path = "vendor/kira", version = "=0.12.1", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+ ab_glyph = "0.2"
