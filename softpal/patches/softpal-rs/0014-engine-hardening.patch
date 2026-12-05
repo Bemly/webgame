@@ -1,0 +1,107 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 395d280..a665e71 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -944,8 +944,6 @@ dependencies = [
+ [[package]]
+ name = "cpal"
+ version = "0.17.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5b1f9c7312f19fc2fa12fd7acaf38de54e8320ba10d1a02dcbe21038def51ccb"
+ dependencies = [
+  "alsa 0.10.0",
+  "coreaudio-rs 0.13.0",
+diff --git a/crates/pal-vm/src/config.rs b/crates/pal-vm/src/config.rs
+index b7d384e..0e9200e 100644
+--- a/crates/pal-vm/src/config.rs
++++ b/crates/pal-vm/src/config.rs
+@@ -326,7 +326,8 @@ pub fn parse_system_ini(bytes: &[u8], nls: Nls) -> anyhow::Result<IniFile> {
+         }
+         Err(requested) => match parse_ini_nls(bytes, Nls::ShiftJis) {
+             Ok(ini) => {
+-                log::warn!(
++                // 回退成功是正常路径（汉化包把 ini 留成 SJIS），不该报 WARN。
++                log::debug!(
+                     "SYSTEM.INI does not decode as {nls:?} ({requested}); \
+                      read as the engine's Shift-Jis"
+                 );
+diff --git a/crates/pal-vm/src/renderer/mod.rs b/crates/pal-vm/src/renderer/mod.rs
+index 6306714..7f19b58 100644
+--- a/crates/pal-vm/src/renderer/mod.rs
++++ b/crates/pal-vm/src/renderer/mod.rs
+@@ -535,8 +535,14 @@ fn draw_textured_rect(
+     let src_y = sprite.src.y * texture.height as f32;
+     let src_w = sprite.src.w * texture.width as f32;
+     let src_h = sprite.src.h * texture.height as f32;
+-    let smooth_upscale =
+-        sprite.smooth_upscale && (dst_rect.w > src_w * 1.1 || dst_rect.h > src_h * 1.1);
++    // 只要被缩放（放大或缩小）超过 2% 就走双线性：原版引擎对缩放后的立绘/贴图
++    // 一直用线性采样，这里如果只在 >1.1 倍放大时才平滑，缩小的立绘就会出现
++    // 明显锯齿。1:1 的 UI 仍然走最近邻，保持像素锐利。
++    let ratio_x = if src_w > 0.0 { dst_rect.w / src_w } else { 1.0 };
++    let ratio_y = if src_h > 0.0 { dst_rect.h / src_h } else { 1.0 };
++    let scaled = (ratio_x - 1.0).abs() > 0.02 || (ratio_y - 1.0).abs() > 0.02;
++    let smooth_upscale = scaled
++        || (sprite.smooth_upscale && (ratio_x > 1.1 || ratio_y > 1.1));
+     let source_bounds = [
+         sprite.source_rect[0].clamp(0, texture.width as i32 - 1),
+         sprite.source_rect[1].clamp(0, texture.height as i32 - 1),
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index 179b89c..44fe02b 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -1697,7 +1697,9 @@ impl ScriptRuntime {
+                     }
+                     log::debug!("[trace-text] loaded PAL bitmap font {:?}", asset.name);
+                 }
+-                Err(err) => log::warn!(
++                // 位图字体（default_font.DAT）是 PAL 老格式，本移植只用 TTF；
++                // 认不出就保持 TTF 路径，不必每次启动刷 WARN。
++                Err(err) => log::debug!(
+                     "[trace-text] PAL bitmap font {:?} is invalid: {err}",
+                     asset.name
+                 ),
+@@ -4581,7 +4583,9 @@ impl ScriptRuntime {
+                                 "  extcall skip cleanup argc={count} args={dropped:?}"
+                             ));
+                         }
+-                        log::warn!(
++                        // 已知的良性 no-op（is_touch 等）：保持返回值 0，只打 debug，
++                        // 免得每次点击都刷一条 WARN 把真正的错误淹掉。
++                        log::debug!(
+                             "unimplemented extcall ext_{:04X}_{:04X}.{} pc=0x{:08X} argc={} args={:?} -> 0",
+                             category,
+                             index,
+diff --git a/crates/pal-vm/src/runtime/font_resource.rs b/crates/pal-vm/src/runtime/font_resource.rs
+index 62b4b22..0568a99 100644
+--- a/crates/pal-vm/src/runtime/font_resource.rs
++++ b/crates/pal-vm/src/runtime/font_resource.rs
+@@ -53,7 +53,8 @@ impl ScriptRuntime {
+             }
+         })();
+         if let Err(error) = result {
+-            log::warn!("[trace-font] font resource {name:?} failed: {error}");
++            // default_font 是 PAL 位图字体，本移植不实现；TTF 已顶上，降为 debug。
++            log::debug!("[trace-font] font resource {name:?} failed: {error}");
+         }
+         self.text_state.dirty = true;
+         self.history_state.layout_cache = None;
+diff --git a/crates/pal-vm/src/wasm_render_gl.rs b/crates/pal-vm/src/wasm_render_gl.rs
+index 7086625..2c5050a 100644
+--- a/crates/pal-vm/src/wasm_render_gl.rs
++++ b/crates/pal-vm/src/wasm_render_gl.rs
+@@ -586,9 +586,12 @@ fn draw_sprite(
+     let modulation = blend_state.modulation(sprite.color);
+     let src_w = sprite.src.w * cached.width as f32;
+     let src_h = sprite.src.h * cached.height as f32;
++    let ratio_x = if src_w > 0.0 { sprite.dst.w / src_w } else { 1.0 };
++    let ratio_y = if src_h > 0.0 { sprite.dst.h / src_h } else { 1.0 };
+     let smooth = sprite.raster_fx.is_none()
+-        && sprite.smooth_upscale
+-        && (sprite.dst.w > src_w * 1.1 || sprite.dst.h > src_h * 1.1);
++        && ((ratio_x - 1.0).abs() > 0.02
++            || (ratio_y - 1.0).abs() > 0.02
++            || (sprite.smooth_upscale && (ratio_x > 1.1 || ratio_y > 1.1)));
+     let mut uvs = [sprite.src.x, sprite.src.y, sprite.src.w, sprite.src.h];
+     if smooth && uvs != [0.0, 0.0, 1.0, 1.0] {
+         // 半纹素内缩，避免相邻动画 cell 线性采样渗色（照抄 wgpu sprite_sampling）。

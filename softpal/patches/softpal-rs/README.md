@@ -17,26 +17,34 @@
 | `0011-no-fallback-text.patch` | 去掉文本解析的兜底路径 |
 | `0012-text-offset-remap.patch` | TEXT.DAT 转 UTF-8 后按原偏移表重映射（`assets` + `runtime`） |
 | `0013-avfp-delta.patch` | `AVFP` 矩形差分解码（补丁块连 alpha 整块盖回 base）、`avfd-export` 模块声明、SOUND 默认音量 voice 100 / bgm 70 |
+| `0014-engine-hardening.patch` | 良性日志降为 debug（SYSTEM.INI 解码回退 / 未实现 extcall / PAL 位图字体）、缩放精灵一律双线性采样（抗锯齿）、cpal WebAudio 游标落后时 clamp（点击卡顿断音修复） |
 
 ## 重新生成
 
 **只对 `0001`–`0005` 有效。** 那 5 个是按文件分组的「相对上游 HEAD 的完整 diff」，
 后面 `0006` 起是在前序补丁之上手写的增量 hunk。直接跑脚本会先 `rm -f *.patch`
-再只重生成 0001–0005，把 0006–0013 删掉、且把它们的改动吞进 0001–0003，
-导致链断裂。改完 0006 之后的代码时，请按同样方式新增一个 `0014-*.patch`
+再只重生成 0001–0005，把 0006–0014 删掉、且把它们的改动吞进 0001–0003，
+导致链断裂。改完 0006 之后的代码时，请按同样方式新增一个 `0015-*.patch`
 （手工摘 hunk，或按下面步骤生成相对「已应用状态」的增量）。
 
-生成增量补丁（`0013` 就是这样来的）：
+生成增量补丁（`0014` 就是这样来的）：
 
 ```bash
-# 在干净的上游树里依次应用现有补丁，提交成基线
+# 1) 干净上游树 → 应用现有补丁 → **先 commit 成基线**。
+#    注意 git apply 只改工作树不进 index；不 commit 就 diff --cached
+#    会把整条链的内容都算进增量（0013 之后曾踩过这个坑）。
 git archive HEAD | tar -x -C /tmp/pt && cd /tmp/pt && git init -q . && git add -A
 git -c user.email=x -c user.name=x commit -qm base
 for p in <patches>/0*.patch; do git apply -p1 "$p"; done
-# 把改过的文件覆盖进来，再导出相对基线的增量
-cp <submodule>/crates/pal-vm/src/*.rs crates/pal-vm/src/
-git add -A && git diff --cached --binary > <patches>/0014-xxx.patch
+git add -A && git -c user.email=x -c user.name=x commit -qm chain
+# 2) 覆盖 submodule 当前内容（目录名不带尾斜杠），导出相对基线的纯增量
+rsync -a <submodule>/Cargo.lock <submodule>/Cargo.toml <submodule>/crates .
+git add -A && git diff --cached --binary > <patches>/0015-xxx.patch
 ```
+
+`vendor/cpal` 不进补丁：它由主仓库 `vendor/cpal/` 直接跟踪，构建时
+`scripts/build-wasm.sh` 会整份铺进 submodule；补丁链里 `0006` 只写
+workspace 引用。
 
 验证链是否还能走通：干净树顺序 `git apply` 到最新补丁，再比对产物文件哈希。
 

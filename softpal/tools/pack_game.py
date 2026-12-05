@@ -31,6 +31,10 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 EXCLUDE_DIRS = {
+    # save/ 是玩家自己的存档（汉化包里带着一份「CG/回想全开 + 通关存档」的
+    # access.dat / save998.dat）。打进去会让新玩家一开局就全解锁，而且宿主
+    # 侧的 IndexedDB/localStorage 存档与它冲突，所以不随包分发。
+    "save",
     "DL版期間限定追加特典",
     "PC用ボイスアクセサリ20種セット",
     "ショートボイスドラマ「リリィと不思議な家電」",
@@ -52,9 +56,14 @@ def collect(root: str) -> list[tuple[str, str]]:
         for name in sorted(names):
             if name.startswith("."):
                 continue
+            rel = os.path.relpath(os.path.join(base, name), root).replace(os.sep, "/")
+            # 工具产物/备份不随包分发：titleloop.bak 是脚本修复前的备份,
+            # *.offsets / *.utf8 是汉化工具的中间产物,README 是仓库说明。
+            if rel.endswith((".bak", ".offsets", ".utf8")) or rel == "README.md":
+                continue
             full = os.path.join(base, name)
             if os.path.isfile(full):
-                out.append((os.path.relpath(full, root).replace(os.sep, "/"), full))
+                out.append((rel, full))
     return out
 
 
