@@ -192,7 +192,12 @@ def rounded_alpha(w, h, y0, y1, radius, row_alpha):
     return (out * 255).round().clip(0, 255)
 
 
-def rebuild_button_png(blob: bytes, text: str) -> bytes:
+def wrap_sprt(inner: bytes, offset_x: int, offset_y: int, cell_w: int, cell_h: int) -> bytes:
+    """SPRT 容器：宿主解码图 + 原 PGD 的 sprite 元数据（摆放偏移 / cell 尺寸）。"""
+    return b"SPRT" + struct.pack("<iiII", offset_x, offset_y, cell_w, cell_h) + inner
+
+
+def rebuild_button_png(blob: bytes, text: str, sprite: tuple[int, int, int, int]) -> bytes:
     img = Image.open(io.BytesIO(blob)).convert("RGBA")
     arr = np.array(img)
     h, w = arr.shape[:2]
@@ -255,7 +260,8 @@ def rebuild_button_png(blob: bytes, text: str) -> bytes:
     cand = []
     b = io.BytesIO(); flat.save(b, "AVIF", quality=55, speed=4); cand.append(b.getvalue())
     b = io.BytesIO(); flat.save(b, "PNG", optimize=True); cand.append(b.getvalue())
-    return min(cand, key=len)
+    inner = min(cand, key=len)
+    return wrap_sprt(inner, *sprite)
 
 
 def main() -> None:
@@ -267,6 +273,7 @@ def main() -> None:
 
     changed = []
     new_entries = []
+    orig_by_name = {name: blob for name, blob in entries}
     for name, blob in entries:
         key = name.upper()
         text = STRINGS.get(key)
@@ -283,8 +290,18 @@ def main() -> None:
             print(f"[skip] {name}: 未登记布局 {w}x{h}")
             new_entries.append((name, blob))
             continue
-        png = rebuild_button_png(open(src_png, "rb").read(), text)
-        Image.open(io.BytesIO(png)).save(os.path.join(out_dir, name + ".png"))
+        ge = dict(orig_by_name)[name] if name in orig_by_name else blob
+        sprite = (0, 0, 0, 0)
+        if ge[:2] == b"GE" and len(ge) >= 0x1C:
+            ox = struct.unpack_from("<i", ge, 0x04)[0]
+            oy = struct.unpack_from("<i", ge, 0x08)[0]
+            cw = struct.unpack_from("<I", ge, 0x14)[0]
+            ch = struct.unpack_from("<I", ge, 0x18)[0]
+            sprite = (ox, oy, max(1, cw), max(1, ch))
+        png = rebuild_button_png(open(src_png, "rb").read(), text, sprite)
+        with Image.open(src_png) as probe:
+            preview = probe.convert("RGBA")
+        preview.save(os.path.join(out_dir, name + ".png"))
         new_entries.append((name, png))
         changed.append(name)
 
@@ -297,6 +314,8 @@ def main() -> None:
         blob = min([blob, avif], key=len)
         for i, (name, old) in enumerate(new_entries):
             if name.upper() == "SYS_BASE.PGD":
+                w, h = Image.open(base_src).size
+                blob = wrap_sprt(blob, 0, 0, w, h)
                 new_entries[i] = (name, blob)
                 changed.append(name + " (SYS_BASE)")
                 print(f"[ui] SYS_BASE -> AVIF {len(avif)} B")
