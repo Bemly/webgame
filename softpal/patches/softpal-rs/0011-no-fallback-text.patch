@@ -1,0 +1,100 @@
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -15696,65 +15696,20 @@
+         if value == 0x0FFF_FFFF {
+             return Some(String::new());
+         }
+-        if let Some(index) = dynamic_string_index(value) {
+-            return self.dynamic_strings.get(index).cloned();
+-        }
+-        let offset: usize = value.try_into().ok()?;
+-        let text_nls = assets.text_dat_nls(nls);
+-        // Releases whose text calls carry a record id (dense from zero) must
+-        // not resolve through the raw byte-offset path: an id lands mid-pool,
+-        // and a UTF-8 pool decodes uniformly there, happily returning a wrong
+-        // string (a label table, a voice name template...). When the indexed
+-        // walk succeeded, only accept offsets that sit exactly on a record
+-        // boundary whose stored key matches the record id — the property that
+-        // genuine byte-offset references always have. Offsets can never
+-        // collide with small ids: record starts advance by >=5 bytes, so
+-        // start(id) > id for every id past the header.
+-        let indexed = !assets.text_id_offsets.is_empty();
+-        let on_record_boundary = indexed && text_offset_matches_record(&assets.text_dat.bytes, &assets.text_id_offsets, offset);
+-        let direct = if !indexed || on_record_boundary {
+-            read_text_record_string(
+-                &assets.text_dat.bytes,
+-                offset,
+-                text_nls,
+-                assets.text_dat_multilingual,
+-            )
+-            .map(|text| select_text_field(text, self.text_lang, assets.text_dat_multilingual))
+-            .filter(|text| !text.trim().is_empty())
+-            .or_else(|| {
+-                if indexed {
+-                    // A real offset reference sits on the boundary; the
+-                    // boundary-less read_c_string fallback would only reopen
+-                    // the mid-record hole.
+-                    return None;
+-                }
+-                read_c_string(&assets.text_dat.bytes, offset, text_nls)
+-                    .filter(|text| !text.trim().is_empty())
+-            })
+-        } else {
+-            None
+-        };
+-        if let Some(text) = direct {
+-            return Some(text);
++        let index = dynamic_string_index(value)?;
++        if let Some(text) = self.dynamic_strings.get(index) {
++            return Some(text.clone());
+         }
+-        // Releases whose text calls carry a record id instead of a byte offset
+-        // (this build does) resolve through the indexed table.
+-        if let Ok(id) = u32::try_from(value) {
+-            if let Some(&record_offset) = assets.text_id_offsets.get(&id) {
+-                if let Some(text) = read_text_record_string(
+-                    &assets.text_dat.bytes,
+-                    record_offset,
+-                    text_nls,
+-                    assets.text_dat_multilingual,
+-                ) {
+-                    let text = select_text_field(text, self.text_lang, assets.text_dat_multilingual);
+-                    if !text.trim().is_empty() {
+-                        return Some(text);
+-                    }
+-                }
+-            }
+-        }
+-        read_c_string(&assets.file_dat.bytes, offset, nls)
++        // This build's script text calls carry TEXT.DAT record ids. One path.
++        let record_offset = *assets.text_id_offsets.get(&(value as u32))?;
++        let text = read_text_record_string(
++            &assets.text_dat.bytes,
++            record_offset,
++            assets.text_dat_nls(nls),
++            assets.text_dat_multilingual,
++        )?;
++        let text = select_text_field(text, self.text_lang, assets.text_dat_multilingual);
++        (!text.trim().is_empty()).then_some(text)
+     }
+ 
+     fn resolve_resource_string(&self, value: i32, assets: &CoreAssets, nls: Nls) -> Option<String> {
+@@ -18152,18 +18107,6 @@
+ /// this accepts them; record ids (dense from zero) can never satisfy it
+ /// because record starts advance by at least 5 bytes per record and can
+ /// never equal their own id past the header.
+-fn text_offset_matches_record(
+-    bytes: &[u8],
+-    id_offsets: &std::collections::HashMap<u32, usize>,
+-    offset: usize,
+-) -> bool {
+-    if offset + 4 > bytes.len() {
+-        return false;
+-    }
+-    let key = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+-    id_offsets.get(&key) == Some(&offset)
+-}
+-
+ fn read_text_record_string(bytes: &[u8], offset: usize, nls: Nls, multilingual: bool) -> Option<String> {
+     let start = offset.checked_add(4)?;
+     if multilingual {
