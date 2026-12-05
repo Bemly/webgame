@@ -366,27 +366,64 @@ index 0000000..7efa0a2
 +    Ok(())
 +}
 diff --git a/crates/pal-vm/src/image.rs b/crates/pal-vm/src/image.rs
-index 958407f..4ec9cd8 100644
+index 958407f..78efa73 100644
 --- a/crates/pal-vm/src/image.rs
 +++ b/crates/pal-vm/src/image.rs
-@@ -10,14 +10,45 @@ pub struct DecodedImage {
+@@ -10,14 +10,82 @@ pub struct DecodedImage {
  }
  
  pub fn decode_image(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
 -    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
 -        return png::decode(bytes);
+-    }
+-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+-        return jpeg::decode(bytes);
++    // SPRT 容器：宿主解码的图 + 原 PGD 的 sprite 元数据（摆放偏移与 cell 尺寸）。
++    // 位图替换 PGD 条目时这些信息会丢，引擎会把整张 sprite 画在 (0,0) 且 cell 变成
++    // 整图尺寸（状态帧全部叠出、热区错位），所以打包时必须带上。
++    if bytes.starts_with(b"SPRT") {
++        anyhow::ensure!(bytes.len() > 20, "SPRT container too short: {}", bytes.len());
++        let inner = &bytes[20..];
++        let mut image = decode_host_or_builtin(inner)?;
++        let (offset_x, offset_y) = read_i32_pair(bytes, 4)?;
++        let (cell_w, cell_h) = read_u32_pair(bytes, 12)?;
++        image.offset_x = offset_x;
++        image.offset_y = offset_y;
++        image.cell_width = cell_w.min(image.width).max(1);
++        image.cell_height = cell_h.min(image.height).max(1);
++        return Ok(image);
++    }
 +    // wasm 侧 PNG/JPEG/BMP/AVIF 一律交给浏览器原生解码（createImageBitmap）：
 +    // wasm 里不再编这几套 Rust 解码器。未就绪返回 ImagePending，由 extcall 回卷重试。
 +    #[cfg(target_arch = "wasm32")]
 +    if is_host_decodable(bytes) {
 +        return decode_via_host(bytes);
++    }
++    decode_image_builtin(bytes)
++}
++
++fn decode_host_or_builtin(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
++    #[cfg(target_arch = "wasm32")]
++    {
++        if is_host_decodable(bytes) {
++            return decode_via_host(bytes);
++        }
      }
--    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
--        return jpeg::decode(bytes);
--    }
 -    if bytes.starts_with(b"BM") {
 -        return bmp::decode(bytes);
 +    decode_image_builtin(bytes)
++}
++
++fn read_i32_pair(bytes: &[u8], at: usize) -> anyhow::Result<(i32, i32)> {
++    let a = i32::from_le_bytes(bytes[at..at + 4].try_into()?);
++    let b = i32::from_le_bytes(bytes[at + 4..at + 8].try_into()?);
++    Ok((a, b))
++}
++
++fn read_u32_pair(bytes: &[u8], at: usize) -> anyhow::Result<(u32, u32)> {
++    let a = u32::from_le_bytes(bytes[at..at + 4].try_into()?);
++    let b = u32::from_le_bytes(bytes[at + 4..at + 8].try_into()?);
++    Ok((a, b))
 +}
 +
 +/// 浏览器 createImageBitmap 能直接吃的格式。
@@ -422,7 +459,7 @@ index 958407f..4ec9cd8 100644
      }
      if bytes.len() >= 0x20 && bytes.get(0..3) == Some(b"GE ") {
          return decode_pgd_ge(bytes);
-@@ -25,14 +56,151 @@ pub fn decode_image(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
+@@ -25,14 +93,151 @@ pub fn decode_image(bytes: &[u8]) -> anyhow::Result<DecodedImage> {
      if bytes.len() >= 0x38 && bytes.get(0..4) == Some(b"PGD3") {
          anyhow::bail!("PGD3 delta image requires a base-resource resolver");
      }
@@ -574,7 +611,7 @@ index 958407f..4ec9cd8 100644
  mod png;
  
  /// Limit the new general-purpose image decoders before allocating pixel data.
-@@ -55,9 +223,69 @@ where
+@@ -55,9 +260,69 @@ where
      if bytes.len() >= 0x38 && bytes.get(0..4) == Some(b"PGD3") {
          return decode_pgd3_delta(bytes, resolver);
      }
@@ -644,7 +681,7 @@ index 958407f..4ec9cd8 100644
  fn decode_pgd3_delta<F>(bytes: &[u8], resolver: &mut F) -> anyhow::Result<DecodedImage>
  where
      F: FnMut(&str) -> anyhow::Result<Vec<u8>>,
-@@ -86,8 +314,11 @@ where
+@@ -86,8 +351,11 @@ where
          _ => anyhow::bail!("unsupported PGD3 bpp {bpp}"),
      };
      let base_bytes = resolver(&base_name)?;

@@ -91,6 +91,11 @@ python3 tools/sysbase_cn.py "<游戏目录>"      # -> frontend/static/SYS_BASE_
 SYS_BASE_CN=frontend/static/SYS_BASE_CN.avif   python3 tools/ui_localize.py "<游戏目录>/system.pac" <png目录> <输出目录>
 ```
 
+被替换的条目统一包成 `SPRT` 容器（20 字节头 + 宿主图）：头里带原 PGD 的摆放偏移与
+cell 尺寸，引擎据此摆放 sprite 和切状态帧——没有它整张 sprite 会画在 (0,0) 且四条
+状态全部叠出、点击热区错位。元数据用 `tools/fix_sprite_meta.py` 从一份未修改的原始
+pac 按条目名补齐（之前 avify 过的 70 张同样受益）。
+
 做法：按钮图是「标题条 + 若干 40px 按钮」的规则结构，逐行取该行出现最多的量化颜色
 重建背景（保留圆角与逐行不透明度），再用 Hiragino Sans GB W6 写中文；半透明的
 动画中间帧借用最不透明那条的颜色。SYS_BASE 的标签压在纹理背景上，擦除会留拖影，
