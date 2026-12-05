@@ -548,6 +548,8 @@ function fitCanvas() {
   canvas.style.maxHeight = `${availH}px`;
   canvas.style.transform = rotation ? `rotate(${rotation}deg)` : "";
   canvas.dataset.rotate = String(rotation);
+  // 引擎靠这个值把视口坐标反变换回画布坐标（不能让它自己读 DOM：会强制布局）
+  globalThis.__sena?.sena_set_rotation?.(rotation);
 }
 
 function setRotation(degrees, persist = true) {
@@ -584,10 +586,22 @@ function initToolbarAutoHide() {
   poke();
 }
 
+// 资源包自己声明了正确编码（game.json 的 nls）就锁定它：
+// 汉化版是「cp932 字节 + 私用字形映射」或已转好的 UTF-8，选错必乱码。
+function applyManifestNls(manifest) {
+  const forced = new URLSearchParams(location.search).get("nls") || manifest.nls;
+  if (!forced) return null;
+  nlsSelect.value = forced;
+  nlsSelect.disabled = true;
+  const label = document.querySelector('label[for="nls"]');
+  if (label) label.hidden = true;
+  return forced;
+}
+
 async function boot() {
-  const nls = nlsSelect.value;
   try {
     const manifest = await loadManifest();
+    const nls = applyManifestNls(manifest) || nlsSelect.value;
     document.getElementById("game-title").textContent = manifest.title || "Sena Web";
     document.title = `${manifest.title || "Sena"} · 浏览器版`;
 

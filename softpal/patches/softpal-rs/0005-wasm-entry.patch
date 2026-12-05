@@ -317,10 +317,18 @@ index 0000000..543f818
 +    eprintln!("shown {shown} instructions");
 +}
 diff --git a/crates/pal-vm/src/wasm_entry.rs b/crates/pal-vm/src/wasm_entry.rs
-index fa67ecb..cc935af 100644
+index fa67ecb..8c2f423 100644
 --- a/crates/pal-vm/src/wasm_entry.rs
 +++ b/crates/pal-vm/src/wasm_entry.rs
-@@ -26,9 +26,48 @@ pub fn start_sena_from_directory(
+@@ -1,6 +1,7 @@
+ #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+ 
+ use std::cell::RefCell;
++use std::sync::atomic::{AtomicU32, Ordering};
+ use std::path::PathBuf;
+ use std::rc::Rc;
+ 
+@@ -26,9 +27,48 @@ pub fn start_sena_from_directory(
      nls: String,
  ) -> Result<(), JsValue> {
      console_error_panic_hook::set_once();
@@ -369,17 +377,26 @@ index fa67ecb..cc935af 100644
  #[wasm_bindgen]
  pub fn sena_wasm_start(canvas_id: &str) -> Result<(), JsValue> {
      start_sena_from_directory(canvas_id.to_owned(), String::new(), String::from("sjis"))
-@@ -63,6 +102,9 @@ extern "C" {
+@@ -63,6 +103,18 @@ extern "C" {
  
      #[wasm_bindgen(js_name = senaKnownFileCount)]
      fn js_sena_known_file_count() -> u32;
 +
 +    #[wasm_bindgen(js_name = senaListDir)]
 +    fn js_sena_list_dir(path: &str) -> js_sys::Array;
++}
++
++/// 宿主同步的画布旋转角（0/90/180/270）。wasm 单线程，Relaxed 足够。
++static CANVAS_ROTATION: AtomicU32 = AtomicU32::new(0);
++
++/// 供宿主设置画布旋转；`pointer_position` 依赖它把视口坐标反变换回画布坐标。
++#[wasm_bindgen]
++pub fn sena_set_rotation(degrees: u32) {
++    CANVAS_ROTATION.store(degrees % 360, Ordering::Relaxed);
  }
  
  struct WasmPlayer {
-@@ -93,11 +135,22 @@ impl WasmPlayer {
+@@ -93,11 +145,22 @@ impl WasmPlayer {
              .dyn_into::<CanvasRenderingContext2d>()
              .map_err(|_| JsValue::from_str("canvas context is not 2D"))?;
  
@@ -407,7 +424,7 @@ index fa67ecb..cc935af 100644
          })
          .map_err(|e| JsValue::from_str(&format!("create engine: {e:#}")))?;
  
-@@ -141,19 +194,60 @@ impl WasmPlayer {
+@@ -141,19 +204,57 @@ impl WasmPlayer {
          )?;
          self.context.put_image_data(&data, 0.0, 0.0)?;
          self.engine.input_begin_frame();
@@ -426,13 +443,10 @@ index fa67ecb..cc935af 100644
 +        Ok(terminal)
 +    }
 +
-+    /// 画布的 CSS 旋转角（0/90/180/270），由宿主写在 `data-rotate` 上。
++    /// 画布的 CSS 旋转角，由宿主通过 `sena_set_rotation` 传入。
++    /// 不能在事件回调里读 DOM（get_attribute 会强制布局，且正处 RefCell 借用中）。
 +    fn canvas_rotation(&self) -> i32 {
-+        self.canvas
-+            .get_attribute("data-rotate")
-+            .and_then(|value| value.trim().parse::<i32>().ok())
-+            .map(|value| ((value % 360) + 360) % 360)
-+            .unwrap_or(0)
++        CANVAS_ROTATION.load(Ordering::Relaxed) as i32
      }
  
      fn pointer_position(&self, event: &MouseEvent) -> (f64, f64) {
@@ -474,6 +488,41 @@ index fa67ecb..cc935af 100644
          )
      }
  }
+@@ -196,9 +297,11 @@ fn attach_input_handlers(player: &Rc<RefCell<WasmPlayer>>) -> Result<(), JsValue
+         let player = player.clone();
+         let closure = Closure::wrap(Box::new(move |event: MouseEvent| {
+             event.prevent_default();
+-            let (x, y) = player.borrow().pointer_position(&event);
++            // 同步 XHR（readRangeSync）期间浏览器会跑嵌套事件循环，事件可能
++            // 重入到持有可变借用的帧循环里；丢掉这次事件即可，不能 panic。
++            let Ok(mut player) = player.try_borrow_mut() else { return };
++            let (x, y) = player.pointer_position(&event);
+             player
+-                .borrow_mut()
+                 .engine
+                 .handle_event(PalEvent::Input(InputEvent::CursorMoved { x, y }));
+         }) as Box<dyn FnMut(_)>);
+@@ -212,8 +315,8 @@ fn attach_input_handlers(player: &Rc<RefCell<WasmPlayer>>) -> Result<(), JsValue
+         let focus_target = canvas.clone();
+         let closure = Closure::wrap(Box::new(move |event: MouseEvent| {
+             event.prevent_default();
+-            let (x, y) = player.borrow().pointer_position(&event);
+-            let mut player = player.borrow_mut();
++            let Ok(mut player) = player.try_borrow_mut() else { return };
++            let (x, y) = player.pointer_position(&event);
+             player
+                 .engine
+                 .handle_event(PalEvent::Input(InputEvent::CursorMoved { x, y }));
+@@ -235,8 +338,8 @@ fn attach_input_handlers(player: &Rc<RefCell<WasmPlayer>>) -> Result<(), JsValue
+         let closure = Closure::wrap(Box::new(move |event: KeyboardEvent| {
+             if let Some(key) = map_key(&event.key()) {
+                 event.prevent_default();
++                let Ok(mut player) = player.try_borrow_mut() else { return };
+                 player
+-                    .borrow_mut()
+                     .engine
+                     .handle_event(PalEvent::Input(InputEvent::Keyboard {
+                         key_name: key,
 diff --git a/crates/pal-vm/tests/operand_fixture.rs b/crates/pal-vm/tests/operand_fixture.rs
 index 8f2bac1..58a0801 100644
 --- a/crates/pal-vm/tests/operand_fixture.rs
