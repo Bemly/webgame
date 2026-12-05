@@ -1,0 +1,131 @@
+diff --git a/crates/pal-vm/src/image.rs b/crates/pal-vm/src/image.rs
+index 78efa73..0e3fa6c 100644
+--- a/crates/pal-vm/src/image.rs
++++ b/crates/pal-vm/src/image.rs
+@@ -263,6 +263,9 @@ where
+     if bytes.len() >= 8 && bytes.get(0..4) == Some(b"AVFD") {
+         return decode_avfd_delta(bytes, resolver);
+     }
++    if bytes.len() >= 8 && bytes.get(0..4) == Some(b"AVFP") {
++        return decode_avfp_delta(bytes, resolver);
++    }
+     decode_image(bytes)
+ }
+ 
+@@ -323,6 +326,76 @@ where
+     })
+ }
+ 
++/// AVFP 矩形补丁差分条目：
++/// `AVFP` + u32 base 名长度 + base 名 + u32 x + u32 y + u32 w + u32 h + 内嵌 AVIF(w×h)。
++///
++/// 语义等价于原版 PGD3「矩形补丁」：base 为底，把 w×h 的补丁块连同 alpha 整体
++/// 覆盖到 (x, y)，矩形外像素一个都不动。这里没有 alpha 蒙版边界，因此不存在
++/// 「蒙版外扩一圈忘填色 → 五官黑框」这类失败模式；代价是补丁必须自带完整像素。
++fn decode_avfp_delta<F>(bytes: &[u8], resolver: &mut F) -> anyhow::Result<DecodedImage>
++where
++    F: FnMut(&str) -> anyhow::Result<Vec<u8>>,
++{
++    let name_len = read_u32(bytes, 4)? as usize;
++    anyhow::ensure!(
++        name_len > 0 && name_len <= 64,
++        "AVFP base name length invalid: {name_len}"
++    );
++    let name_end = 8usize
++        .checked_add(name_len)
++        .ok_or_else(|| anyhow::anyhow!("AVFP base name length overflow"))?;
++    anyhow::ensure!(
++        name_end + 16 < bytes.len(),
++        "AVFP header out of bounds: name_end {name_end}, len {}",
++        bytes.len()
++    );
++    let base_name = String::from_utf8_lossy(&bytes[8..name_end]).into_owned();
++    let x = read_u32(bytes, name_end)? as usize;
++    let y = read_u32(bytes, name_end + 4)? as usize;
++    let w = read_u32(bytes, name_end + 8)? as usize;
++    let h = read_u32(bytes, name_end + 12)? as usize;
++
++    let base_bytes = resolver(&base_name)?;
++    let mut base = match decode_image_with_resolver(&base_bytes, resolver) {
++        Ok(base) => base,
++        Err(err) if err.downcast_ref::<ImagePending>().is_some() => return Err(err),
++        Err(err) => return Err(anyhow::anyhow!("AVFP base {base_name:?} decode failed: {err}")),
++    };
++    let patch = decode_via_host(&bytes[name_end + 16..])?;
++    anyhow::ensure!(
++        patch.width as usize == w && patch.height as usize == h,
++        "AVFP patch {}x{} does not match header {}x{}",
++        patch.width,
++        patch.height,
++        w,
++        h
++    );
++    let base_w = base.width as usize;
++    let base_h = base.height as usize;
++    anyhow::ensure!(
++        w > 0
++            && h > 0
++            && x.checked_add(w).is_some_and(|right| right <= base_w)
++            && y.checked_add(h).is_some_and(|bottom| bottom <= base_h),
++        "AVFP patch rect {x},{y} {w}x{h} exceeds base {base_w}x{base_h}"
++    );
++    let mut rgba = base.rgba;
++    for row in 0..h {
++        let dst = ((y + row) * base_w + x) * 4;
++        let src = row * w * 4;
++        rgba[dst..dst + w * 4].copy_from_slice(&patch.rgba[src..src + w * 4]);
++    }
++    Ok(DecodedImage {
++        width: base.width,
++        height: base.height,
++        cell_width: base.cell_width,
++        cell_height: base.cell_height,
++        offset_x: base.offset_x,
++        offset_y: base.offset_y,
++        rgba,
++    })
++}
++
+ fn decode_pgd3_delta<F>(bytes: &[u8], resolver: &mut F) -> anyhow::Result<DecodedImage>
+ where
+     F: FnMut(&str) -> anyhow::Result<Vec<u8>>,
+diff --git a/crates/pal-vm/src/lib.rs b/crates/pal-vm/src/lib.rs
+index 4d4c3b1..6b141f0 100644
+--- a/crates/pal-vm/src/lib.rs
++++ b/crates/pal-vm/src/lib.rs
+@@ -38,6 +38,7 @@ pub mod task;
+ 
+ #[cfg(all(feature = "desktop", target_arch = "wasm32", target_os = "unknown"))]
+ pub mod wasm_entry;
++#[cfg(target_arch = "wasm32")]
+ pub mod wasm_render_gl;
+ 
+ /// Refuses implausible single allocations so a corrupt size cannot turn into
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index bb4cdfe..179b89c 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -983,10 +983,10 @@ impl Default for TextSubsystemState {
+             history_enabled: true,
+             voice_cut_enabled: false,
+             voice_enabled: true,
+-            // VmCtx_Init initializes PAL sound volume fields to 5000; native
+-            // voice_get_volume returns 100 * field / 10000, so script-visible
+-            // default volume is 50.
+-            voice_volume: 50,
++            // 原版 VmCtx_Init 把 voice 音量字段初始化成 5000（script-visible 50），
++            // 结果配音比 BGM 低 6dB，玩家普遍反映听不清。这里改成 100（满档），
++            // 并把 BGM 默认降到 70，让配音比 BGM 高约 3dB。
++            voice_volume: 100,
+             voice_muted: false,
+             voice_info: BTreeMap::new(),
+             bgv_enabled: true,
+@@ -1554,7 +1554,7 @@ impl ScriptRuntime {
+             bgv_state: BgvState::default(),
+             master_volume_percent: 100,
+             master_muted: false,
+-            bgm_volume_percent: 100,
++            bgm_volume_percent: 70,
+             bgm_muted: false,
+             bgm_auto_volume_percent: 100,
+             bgm_auto_muted: false,

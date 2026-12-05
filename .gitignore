@@ -17,3 +17,7 @@ __pycache__/
 
 # 本地 HTTPS 证书（含私钥，按机器生成）
 /softpal/frontend/.certs/
+
+# 探针 / 音频诊断产物（本地复现用，不入库）
+/softpal/audio-check/
+/softpal/audio-out/

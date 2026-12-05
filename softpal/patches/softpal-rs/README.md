@@ -9,16 +9,36 @@
 | `0003-runtime-extcalls.patch` | 脚本运行时：扩展调用落地、文本/场景/存档兼容、`Retry` 回卷重试、按钮与历史查询 |
 | `0004-font-render.patch` | 外部 TTF 字面加载（`ab_glyph`）、字体资源解析、栅格化与渲染管线 |
 | `0005-wasm-entry.patch` | wasm 入口（canvas/键盘/鼠标/音频）、测试夹具、`pal-script` 示例 |
+| `0006-audio-prefetch.patch` | `vendor/cpal` 补丁进 workspace、`vendor/kira` 的 cpal wasm 后端 |
+| `0007-text-resolve.patch` | 文本解析：带 record id 的发行版不接受落在字符串中段的裸偏移 |
+| `0008-frame-profiling.patch` | `wasm_entry` 帧耗时剖析钩子 |
+| `0009-webgl-renderer.patch` | `wasm_render_gl`：WebGL 渲染后端 |
+| `0010-release-log-strip.patch` | release 构建剥掉日志 |
+| `0011-no-fallback-text.patch` | 去掉文本解析的兜底路径 |
+| `0012-text-offset-remap.patch` | TEXT.DAT 转 UTF-8 后按原偏移表重映射（`assets` + `runtime`） |
+| `0013-avfp-delta.patch` | `AVFP` 矩形差分解码（补丁块连 alpha 整块盖回 base）、`avfd-export` 模块声明、SOUND 默认音量 voice 100 / bgm 70 |
 
 ## 重新生成
 
-改完 submodule 里的代码后：
+**只对 `0001`–`0005` 有效。** 那 5 个是按文件分组的「相对上游 HEAD 的完整 diff」，
+后面 `0006` 起是在前序补丁之上手写的增量 hunk。直接跑脚本会先 `rm -f *.patch`
+再只重生成 0001–0005，把 0006–0013 删掉、且把它们的改动吞进 0001–0003，
+导致链断裂。改完 0006 之后的代码时，请按同样方式新增一个 `0014-*.patch`
+（手工摘 hunk，或按下面步骤生成相对「已应用状态」的增量）。
+
+生成增量补丁（`0013` 就是这样来的）：
 
 ```bash
-./scripts/export-patches.sh
+# 在干净的上游树里依次应用现有补丁，提交成基线
+git archive HEAD | tar -x -C /tmp/pt && cd /tmp/pt && git init -q . && git add -A
+git -c user.email=x -c user.name=x commit -qm base
+for p in <patches>/0*.patch; do git apply -p1 "$p"; done
+# 把改过的文件覆盖进来，再导出相对基线的增量
+cp <submodule>/crates/pal-vm/src/*.rs crates/pal-vm/src/
+git add -A && git diff --cached --binary > <patches>/0014-xxx.patch
 ```
 
-它按上面同样的分组重新导出，新增文件会先 `git add -N` 再进 diff。
+验证链是否还能走通：干净树顺序 `git apply` 到最新补丁，再比对产物文件哈希。
 
 ## 换上游版本
 
