@@ -114,8 +114,14 @@ pac 按条目名补齐（之前 avify 过的 70 张同样受益）。
 
 - Rust + `wasm32-unknown-unknown` target
 - `wasm-bindgen` 0.2.130（版本必须与 `Cargo.lock` 里的 `wasm-bindgen` 一致）
-- `zstd` 命令行（打包资源）
+- `brotli` 命令行（打包资源，默认压缩器 `-q 11`）
+- `zstd` 命令行（`--codec=zstd` 时用，`-19 --zstd=wlog=23`）
 - Python 3.10+、`fonttools`（切字体子集）
+
+运行时要求：`game.spk` 的每条目压缩帧靠浏览器 `DecompressionStream` 解，
+帧格式记在 `game.json` 的 `m` 字段（0 原样 / 1 zstd / 2 brotli）。默认 brotli，
+需要支持 `DecompressionStream('brotli')` 的浏览器（Firefox / Zen 已支持；
+Chrome、Edge 实测不支持 brotli 与 zstd 的这组格式，会直接报错提示）。
 
 ## 许可
 
