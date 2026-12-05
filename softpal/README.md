@@ -76,6 +76,28 @@ Shift-JIS，而简体真字通常不在 JIS 范围，于是取「不能编码为
 `pack_game.py` 发现有 `TEXT.DAT.utf8` 就用它顶替 `data/TEXT.DAT`，并在 `game.json`
 写 `nls: utf8`，前端据此锁定解码方式（编码下拉会灰掉，避免选错乱码）。
 
+## UI 图汉化
+
+设置界面的文字烧在位图里（TEXT.DAT 之外），`tools/ui_localize.py` 负责重绘：
+
+```bash
+# 1) 导出原图（引擎自解码，保证逐字节一致）
+cargo build --release --features cli --bin pgd-export-rgba   # 在 upstream/softpal-rs
+./target/release/pgd-export-rgba <临时目录> --work _w --min-entry 0
+python3 - <<'PY'   # raw -> png（见 tools/ui_localize.py 顶部注释）
+# 2) 生成中文版背景
+python3 tools/sysbase_cn.py "<游戏目录>"      # -> frontend/static/SYS_BASE_CN.avif
+# 3) 重绘按钮并写回 system.pac
+SYS_BASE_CN=frontend/static/SYS_BASE_CN.avif   python3 tools/ui_localize.py "<游戏目录>/system.pac" <png目录> <输出目录>
+```
+
+做法：按钮图是「标题条 + 若干 40px 按钮」的规则结构，逐行取该行出现最多的量化颜色
+重建背景（保留圆角与逐行不透明度），再用 Hiragino Sans GB W6 写中文；半透明的
+动画中间帧借用最不透明那条的颜色。SYS_BASE 的标签压在纹理背景上，擦除会留拖影，
+改为给每个设置项画半透明淡蓝卡片（与按钮风格统一）。输出统一 AVIF（43 张按钮
+235 KB -> 108 KB，PNG 的 0.46 倍；SVG 不适用：照片级像素且 `createImageBitmap`
+不接 SVG，WebP 引擎不支持）。译名表在 `ui_localize.py` 的 `STRINGS`。
+
 ## 依赖
 
 - Rust + `wasm32-unknown-unknown` target
