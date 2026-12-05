@@ -1,0 +1,31 @@
+[14:32:52.711] === launch zen: /Applications/Zen.app/Contents/MacOS/zen --headless -profile /var/folders/bz/gy1yrfsd2_z049k4p84qwyr40000gn/T/zen-probe-2p1es76t -no-remote --marionette about:blank
+[14:32:53.774] marionette hello: {'applicationType': 'gecko', 'marionetteProtocol': 3}
+[14:32:56.033] session ok
+[14:32:56.134] navigating http://127.0.0.1:8124/
+[14:32:57.157] hook: hooked
+[14:32:59.166] boot status: 进入游戏…
+[+2557ms] [log] [WARN] pal_vm::config: SYSTEM.INI does not decode as Utf8 (INI NLS decode failed (Utf8): failed to decode bytes as utf-8); read as the engine's Shift-Jis
+[+2599ms] [log] [WARN] pal_vm::runtime: [trace-text] PAL bitmap font "default_font.DAT" is invalid: font data has no complete lookup table and metrics footer
+[+2729ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0012_0059.is_touch pc=0x00058BE8 argc=0 args=[] -> 0
+[+2730ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0012_005B.? pc=0x00058CF0 argc=1 args=[0] -> 0
+[+2730ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_0002_002F.? pc=0x00058D58 argc=3 args=[1, 0, 1] -> 0
+[+2749ms] [log] [WARN] pal_vm::runtime::font_resource: [trace-font] font resource "default_font" failed: font data has no complete lookup table and metrics footer
+[+2752ms] [log] [WARN] pal_vm::runtime: unimplemented extcall ext_000E_0018.? pc=0x00054E14 argc=3 args=[1, -16, 0] -> 0
+[14:32:59.169] boot ok
+[14:32:59.169] boot_ok=True
+[14:33:01.720] screenshot shot-title.png
+[14:33:04.138] click #5: clicked
+[14:33:10.197] click #10: clicked
+[14:33:16.254] click #15: clicked
+[14:33:22.311] click #20: clicked
+[14:33:28.438] click #25: clicked
+[14:33:34.495] click #30: clicked
+[14:33:34.608] screenshot shot-mid.png
+[14:33:40.671] click #35: clicked
+[14:33:46.739] click #40: clicked
+[14:33:52.781] click #45: clicked
+[+57410ms] [log] [WARN] pal_vm::runtime: [trace-audio] BGM native PlayFade failed: unsupported native byte range outside decoded audio
+[+57416ms] [log] [WARN] pal_vm::effect::scene_transition: transition mask Mask01.bmp: host image decode pending
+[14:33:58.845] click #50: clicked
+[14:34:04.896] clicks done n=54
+[14:34:04.900] perf: slowframes=66 p50=50ms p90=99ms max=419ms longtasks=0 spkRanges=20 zstd=ok

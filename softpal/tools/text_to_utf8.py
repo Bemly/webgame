@@ -153,8 +153,13 @@ def main() -> None:
     print(f"[text] 记录数 {len(records)}")
 
     out = bytearray(header)
+    # Old SJIS offsets -> new UTF-8 offsets. Scripts reference TEXT.DAT by
+    # byte offset computed against the original file; re-encoding shifts every
+    # record. The engine remaps through this table before reading.
+    offset_map = bytearray()
     stats = {"records": 0, "chars_changed": 0, "decode_errors": 0}
     samples = []
+    old_pos = HEADER
     for record_id, raw in records:
         text, changed = convert_text(raw, mapping)
         if "\ufffd" in text:
@@ -163,13 +168,19 @@ def main() -> None:
         stats["chars_changed"] += changed
         if changed and len(samples) < 12:
             samples.append((record_id, raw.decode("cp932", "replace")[:40], text[:40]))
+        offset_map += old_pos.to_bytes(4, "little")
+        offset_map += len(out).to_bytes(4, "little")
         out += record_id.to_bytes(4, "little")
         out += text.encode("utf-8")
         out.append(0)
+        old_pos += len(raw) + 5  # id(4) + raw + NUL(1)
 
     dst = os.path.join(root, "data", "TEXT.DAT.utf8")
     open(dst, "wb").write(bytes(out))
+    map_dst = os.path.join(root, "data", "TEXT.DAT.offsets")
+    open(map_dst, "wb").write(bytes(offset_map))
     print(f"[text] 写出 {dst}（{len(out):,} 字节，原 {len(blob):,}）")
+    print(f"[text] 偏移映射 {map_dst}（{len(offset_map):,} 字节，{len(records)} 条）")
     print(f"[text] 改写字符 {stats['chars_changed']:,}，解码异常记录 {stats['decode_errors']}")
 
     map_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "text_utf8_map.json")
