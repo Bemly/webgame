@@ -1,0 +1,80 @@
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -15701,18 +15701,39 @@
+         }
+         let offset: usize = value.try_into().ok()?;
+         let text_nls = assets.text_dat_nls(nls);
+-        let direct = read_text_record_string(
+-            &assets.text_dat.bytes,
+-            offset,
+-            text_nls,
+-            assets.text_dat_multilingual,
+-        )
+-        .map(|text| select_text_field(text, self.text_lang, assets.text_dat_multilingual))
+-        .filter(|text| !text.trim().is_empty())
+-        .or_else(|| {
+-            read_c_string(&assets.text_dat.bytes, offset, text_nls)
+-                .filter(|text| !text.trim().is_empty())
+-        });
++        // Releases whose text calls carry a record id (dense from zero) must
++        // not resolve through the raw byte-offset path: an id lands mid-pool,
++        // and a UTF-8 pool decodes uniformly there, happily returning a wrong
++        // string (a label table, a voice name template...). When the indexed
++        // walk succeeded, only accept offsets that sit exactly on a record
++        // boundary whose stored key matches the record id — the property that
++        // genuine byte-offset references always have. Offsets can never
++        // collide with small ids: record starts advance by >=5 bytes, so
++        // start(id) > id for every id past the header.
++        let indexed = !assets.text_id_offsets.is_empty();
++        let on_record_boundary = indexed && text_offset_matches_record(&assets.text_dat.bytes, &assets.text_id_offsets, offset);
++        let direct = if !indexed || on_record_boundary {
++            read_text_record_string(
++                &assets.text_dat.bytes,
++                offset,
++                text_nls,
++                assets.text_dat_multilingual,
++            )
++            .map(|text| select_text_field(text, self.text_lang, assets.text_dat_multilingual))
++            .filter(|text| !text.trim().is_empty())
++            .or_else(|| {
++                if indexed {
++                    // A real offset reference sits on the boundary; the
++                    // boundary-less read_c_string fallback would only reopen
++                    // the mid-record hole.
++                    return None;
++                }
++                read_c_string(&assets.text_dat.bytes, offset, text_nls)
++                    .filter(|text| !text.trim().is_empty())
++            })
++        } else {
++            None
++        };
+         if let Some(text) = direct {
+             return Some(text);
+         }
+@@ -18124,6 +18145,25 @@
+     }
+ }
+ 
++/// True when `offset` sits exactly on a `[u32 key][string]` record boundary
++/// whose key equals the record id indexed at that offset.
++///
++/// Genuine byte-offset text references always point at a record start, so
++/// this accepts them; record ids (dense from zero) can never satisfy it
++/// because record starts advance by at least 5 bytes per record and can
++/// never equal their own id past the header.
++fn text_offset_matches_record(
++    bytes: &[u8],
++    id_offsets: &std::collections::HashMap<u32, usize>,
++    offset: usize,
++) -> bool {
++    if offset + 4 > bytes.len() {
++        return false;
++    }
++    let key = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
++    id_offsets.get(&key) == Some(&offset)
++}
++
+ fn read_text_record_string(bytes: &[u8], offset: usize, nls: Nls, multilingual: bool) -> Option<String> {
+     let start = offset.checked_add(4)?;
+     if multilingual {
