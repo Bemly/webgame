@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""把游戏目录打成纯静态分发包：game.spk（zstd 逐条目）+ game.json（清单）。
+"""把游戏目录打成纯静态分发包：game.spk（逐条目压缩）+ game.json（清单）。
 
 容器格式 SPK1：game.spk 是各条目压缩帧首尾相接，索引在 game.json 里，
 用 (offset, clen, raw, method) 定位；重复内容（字体别名）共享同一段字节。
 
-压缩约束（实测 Zen/Firefox 的 DecompressionStream('zstd')）：
-    window <= 8 MiB（wlog<=23）；wlog=24 抛
-    "Frame requires too much memory for decoding"。
-    统一用 `-19 --zstd=wlog=23`（-T 不改变压缩率，仅影响耗时）；已压缩资源（ogg/mp4）压缩率
-    低于 2% 时按原样存储（method=0）。
+method：0 = 原样存储，1 = zstd 帧，2 = brotli 流。默认 brotli。
+
+压缩器：
+  brotli（默认）`-q 11` 最高质量档，不指定 --lgwin，窗口由 brotli 按输入自动
+      选择（<= 16 MiB），实测 Zen/Firefox 的 DecompressionStream('brotli') 可解。
+      比 zstd -19 整包小 1.41 MiB（0.80%），代价是编码慢约 10 倍。
+  zstd（--codec=zstd）`-19 --zstd=wlog=23`：浏览器 DecompressionStream('zstd')
+      限 window <= 8 MiB，wlog=24 会抛 "Frame requires too much memory for
+      decoding"，所以不能加大窗口。
+
+已压缩资源（ogg/mp4）压缩率低于 2% 时按原样存储（method=0）。
 
 用法：
     pack_game.py <游戏目录> <输出目录>
@@ -31,6 +37,11 @@ EXCLUDE_DIRS = {
     "htmlマニュアル",
 }
 STORE_THRESHOLD = 2.0
+# method 编号（写进 game.json 的 m 字段，前端按它挑 DecompressionStream 格式）
+METHOD_STORE = 0
+METHOD_ZSTD = 1
+METHOD_BROTLI = 2
+DEFAULT_CODEC = "brotli"
 FONT_ALIASES = ["fonts/game-ui.ttf", "fonts/game.ttf", "fonts/game-jp.ttf"]
 
 
@@ -122,25 +133,44 @@ def subset_font(font_path: str, root: str, workdir: str) -> str:
     return dst
 
 
-def compress(path: str) -> tuple[bytes, int, int]:
+def compress(path: str, codec: str = DEFAULT_CODEC) -> tuple[bytes, int, int]:
     """返回 (写入 spk 的字节, 原始大小, method)。"""
     raw = os.path.getsize(path)
-    fd, tmp = tempfile.mkstemp(suffix=".zst")
-    os.close(fd)
-    try:
-        subprocess.run(
-            ["zstd", "-q", "-f", "-19", "--zstd=wlog=23", "--no-progress",
-             path, "-o", tmp],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        with open(tmp, "rb") as fh:
-            blob = fh.read()
-    finally:
-        os.unlink(tmp)
+    if codec == "brotli":
+        # -q 11 = 最高质量档；窗口交给 brotli 按输入自动选（<= 16 MiB），
+        # 与 DecompressionStream('brotli') 的窗口上限一致，不需要手写 --lgwin。
+        fd, tmp = tempfile.mkstemp(suffix=".br")
+        os.close(fd)
+        try:
+            subprocess.run(
+                ["brotli", "-q", "11", "-f", "-o", tmp, path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            with open(tmp, "rb") as fh:
+                blob = fh.read()
+        finally:
+            os.unlink(tmp)
+        method = METHOD_BROTLI
+    elif codec == "zstd":
+        fd, tmp = tempfile.mkstemp(suffix=".zst")
+        os.close(fd)
+        try:
+            subprocess.run(
+                ["zstd", "-q", "-f", "-19", "--zstd=wlog=23", "--no-progress",
+                 path, "-o", tmp],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            with open(tmp, "rb") as fh:
+                blob = fh.read()
+        finally:
+            os.unlink(tmp)
+        method = METHOD_ZSTD
+    else:
+        raise SystemExit(f"未知压缩器 {codec!r}，可选 brotli / zstd")
     if raw == 0 or 100.0 * (1 - len(blob) / raw) < STORE_THRESHOLD:
         with open(path, "rb") as fh:
-            return fh.read(), raw, 0
-    return blob, raw, 1
+            return fh.read(), raw, METHOD_STORE
+    return blob, raw, method
 
 
 def find_pal_dll(root: str, explicit: str | None) -> str | None:
@@ -158,6 +188,10 @@ def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
     pal_flag = next((f.split("=", 1)[1] for f in flags if f.startswith("--pal-dll=")), None)
+    codec = next((f.split("=", 1)[1] for f in flags if f.startswith("--codec=")), DEFAULT_CODEC)
+    if codec not in ("brotli", "zstd"):
+        raise SystemExit(f"--codec 只接受 brotli / zstd，收到 {codec!r}")
+    print(f"[pack] 压缩器 {codec}", flush=True)
 
     root = os.path.abspath(args[0])
     outdir = os.path.abspath(args[1]) if len(args) > 1 else os.path.abspath(
@@ -225,7 +259,7 @@ def main() -> None:
 
     packed: dict[str, tuple[bytes, int, int]] = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {pool.submit(compress, path): digest for digest, path in unique.items()}
+        futures = {pool.submit(compress, path, codec): digest for digest, path in unique.items()}
         done = 0
         for fut in futures:
             digest = futures[fut]
@@ -262,8 +296,9 @@ def main() -> None:
     entries.sort(key=lambda e: e["p"].lower())
 
     total_raw = sum(v[1] for v in packed.values())
+    # version 里带上 method：换压缩器后客户端必须重解包，不能只看 raw 大小。
     version = hashlib.sha1(
-        "|".join(f'{e["p"]}:{e["n"]}' for e in entries).encode()
+        "|".join(f'{e["p"]}:{e["n"]}:{e["m"]}' for e in entries).encode()
     ).hexdigest()[:16]
     manifest = {
         "format": "spk1",

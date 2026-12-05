@@ -46,6 +46,13 @@ python3 tools/pack_game.py "<游戏目录>"   # 打包资源到 frontend/static
 `Pal.dll` 放在游戏目录 `_windows_only/dll/Pal.dll` 时打包脚本会自动找到；
 找不到只会告警，结果是注册版扩展调用降级为 Skip。
 
+汉化补丁会重新编译 `data/SCRIPT.SRC`，个别补丁把主标题等待循环的条件改成了常量 0
+（开机 / 回标题时只闪一帧标题就自动进正文）。打包前先检查：
+
+```bash
+python3 tools/fix_title_loop.py --check "<游戏目录>/data/SCRIPT.SRC"   # 有问题加 --fix
+```
+
 ## 手机 / 局域网
 
 `start.sh` 监听 `0.0.0.0`，启动时会打印本机地址。手机与电脑连同一 Wi-Fi 后打开：
