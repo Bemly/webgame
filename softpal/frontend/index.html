@@ -38,11 +38,17 @@
 
     <div id="overlay">
       <div class="panel">
-        <div class="title">Sena</div>
-        <div class="subtitle">SoftPAL 游戏 · 浏览器运行版</div>
-        <div class="progress"><div id="progress-bar"></div></div>
-        <div id="status">正在读取游戏清单…</div>
-        <div class="hint">首次载入需要解包资源，请稍候</div>
+        <div class="title" id="overlay-title">Sena</div>
+        <div class="subtitle" id="overlay-subtitle">SoftPAL 游戏 · 浏览器运行版</div>
+        <div id="loading-box">
+          <div class="progress"><div id="progress-bar"></div></div>
+          <div id="status">正在读取游戏清单…</div>
+          <div class="hint">首次载入需要解包资源，请稍候</div>
+        </div>
+        <div id="game-picker" hidden>
+          <div id="game-list" class="game-list"></div>
+          <div class="hint">选择一部游戏进入；各游戏缓存与存档相互独立</div>
+        </div>
       </div>
     </div>
 
@@ -107,6 +113,7 @@
           <button id="rotate">旋转</button>
           <button id="fullscreen">全屏</button>
           <button id="reload">重载</button>
+          <button id="switch-game">切换游戏</button>
         </div>
         <div class="hud-row">
           <label for="nls">文本编码</label>

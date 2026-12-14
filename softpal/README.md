@@ -11,8 +11,8 @@
 softpal/
 ├── upstream/softpal-rs/        git submodule → github.com/xmoezzz/softpal-rs @ 5ea58b0（原样，不改）
 ├── patches/softpal-rs/         对本仓库 submodule 的补丁（0001–0020），按序号 apply
-├── frontend/                   1 号游戏浏览器端：页面、引擎胶水、静态预览服务器、pkg/（wasm）
-├── frontend2/                  2 号游戏浏览器端（核心脚本与 pkg/ 软链共享 frontend/，static/ 独立）
+├── frontend/                   公共浏览器端：选游页、引擎胶水、静态预览服务器、pkg/（wasm）
+├── games/<游戏名>/              各游戏独立资源包（game.spk + game.json，本地打包产物不入库）
 ├── vendor/cpal/                打过 WebAudio 预排游标补丁的 cpal 副本
 ├── tools/                      资源打包、pac 转换与自动化验证工具
 ├── scripts/                    apply / build / gen-cert
@@ -31,9 +31,9 @@ softpal/
 git submodule update --init --recursive
 ./scripts/apply-patches.sh          # 打补丁
 ./scripts/build-wasm.sh             # 编 wasm 到 frontend/pkg
-python3 tools/pack_game.py "<游戏目录>"   # 打包资源到 frontend/static
+python3 tools/pack_game.py "<游戏目录>" games/<游戏名>   # 打包资源到 games/<游戏名>/
 ./scripts/gen-cert.sh               # 生成局域网 HTTPS 证书（首次）
-./frontend/start.sh                 # https://localhost:8123/
+./frontend/start.sh                 # https://localhost:8123/ （选游页，或 /?game=<游戏名>）
 ```
 
 细节见 [docs/BUILD.md](docs/BUILD.md)，运行时架构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

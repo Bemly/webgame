@@ -32,7 +32,7 @@ python3 frontend/server.py 8123
 
 ## 资源包格式（SPK1）
 
-`frontend/static/game.json`（清单）+ `frontend/static/game.spk`（数据），前端用 Range 按条目取（共享同一 `(o, r, c)` 的字体别名只下载解压一次）。
+`games/<游戏名>/game.json`（清单）+ `games/<游戏名>/game.spk`（数据），前端用 Range 按条目取（共享同一 `(o, r, c)` 的字体别名只下载解压一次）。`server.py` 将 `games/` 挂载到 `/games/` 并动态提供 `/games/index.json`（打包时也会写入静态 `games/index.json` 以兼容纯静态托管）。
 
 ```
 game.spk = 逐条目 brotli（或 zstd）压缩帧首尾相接
@@ -89,8 +89,7 @@ python3 tools/pack_game.py "<游戏目录>" frontend/static
 
 - 不要对 `.spk` 再做一次 gzip/zstd：包内已经压过，二次压缩只会白耗 CPU。
 - `game.json` 可以短缓存，`.spk` 建议长缓存 + 版本号文件名（或依赖 `game.json` 的 `version` 失效）。
-- 换游戏（例如第二部）需要重新跑 `pack_game.py` 覆盖 `frontend/static/`：静态包按单部游戏构建，
-  一个部署目录对应一部。
+- 换游戏或新增游戏：打包到 `games/<新游戏名>/` 即可，单端口通过 `?game=<游戏名>` 或首页游戏库直接切换，各游戏 OPFS 缓存与存档相互独立。
 
 ## 字体（汉化版必读）
 

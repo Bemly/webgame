@@ -98,6 +98,36 @@ html, body {
 #status { font-size: 13px; color: var(--text); }
 .panel .hint { margin-top: 10px; font-size: 12px; color: var(--muted); }
 
+/* 多游戏选择列表 */
+.game-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 22px 0 12px;
+  text-align: left;
+}
+.game-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.15s ease;
+}
+.game-card:hover {
+  border-color: var(--accent);
+  background: rgba(217, 79, 109, 0.12);
+  transform: translateY(-1px);
+}
+.game-card-title { font-size: 15px; font-weight: 600; color: var(--text); }
+.game-card-meta { margin-top: 3px; font-size: 12px; color: var(--muted); }
+.game-card-arrow { font-size: 16px; color: var(--accent-2); flex: 0 0 auto; }
+
 /* 左上角圆形开关：不悬停时 24% 透明，不挡画面 */
 #hud-toggle {
   position: fixed;

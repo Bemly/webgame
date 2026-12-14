@@ -48,7 +48,7 @@ wasm-opt -Os --strip-debug --strip-producers --enable-bulk-memory \
 brotli -q 11 -f -o ../../frontend/pkg/pal_vm_bg.wasm.br ../../frontend/pkg/pal_vm_bg.wasm
 ```
 
-产物落在 `frontend/pkg/`（`pal_vm.js`、`pal_vm_bg.wasm`、`.br`、`.d.ts`，`frontend2/pkg` 软链复用），已被 `.gitignore` 忽略。
+产物落在 `frontend/pkg/`（`pal_vm.js`、`pal_vm_bg.wasm`、`.br`、`.d.ts`），已被 `.gitignore` 忽略。
 当前 release wasm 大小约 **1.93 MiB**（未压缩），`brotli -q 11` 预压后 **638 KiB**。
 
 ## 3. 打包游戏资源
@@ -57,7 +57,7 @@ brotli -q 11 -f -o ../../frontend/pkg/pal_vm_bg.wasm.br ../../frontend/pkg/pal_v
 python3 tools/pack_game.py "<游戏目录路径>" [输出目录] [--pal-dll=<Pal.dll 路径>] [--title=<显示标题>]
 ```
 
-- 输出目录默认 `frontend/static/`，产出 `game.json` + `game.spk`。
+- 输出目录默认 `games/<游戏目录名>/`，产出 `game.json` + `game.spk`，并自动更新 `games/index.json`。
 - 自动剔除 Windows `.exe` 及除 `dll/Pal.dll` 外的 `.dll`。
 - `--pal-dll` 不填时会在游戏目录里找 `_windows_only/dll/Pal.dll`、`dll/Pal.dll`；
   都没有会告警（registered 扩展与 `last_path_wins` 覆盖顺序会失效）。

@@ -12,9 +12,12 @@ const errorPanel = document.getElementById("error-panel");
 const errorText = document.getElementById("error-text");
 const nlsSelect = document.getElementById("nls");
 
-const BUNDLE_URL = "./static/game.spk";
-const MANIFEST_URL = "./static/game.json";
-const CACHE_DIR = "sena-cache-v1";
+const GAME_ID = (new URLSearchParams(location.search).get("game") || "").trim();
+const IS_LEGACY_G1 = GAME_ID === "tenmao1";
+const BUNDLE_URL = GAME_ID ? `./games/${encodeURIComponent(GAME_ID)}/game.spk` : "./static/game.spk";
+const MANIFEST_URL = GAME_ID ? `./games/${encodeURIComponent(GAME_ID)}/game.json` : "./static/game.json";
+// tenmao1 沿用旧存储键以兼容已有 8123 本地存档；其余游戏按 game ID 彻底隔离。
+const CACHE_DIR = (!GAME_ID || IS_LEGACY_G1) ? "sena-cache-v1" : `sena-cache-v1-${GAME_ID}`;
 const CACHE_FILE = "game.bin";
 const CACHE_STATE = "state.json";
 
@@ -77,7 +80,7 @@ async function loadManifest() {
       throw new Error(
         `${MANIFEST_URL} 不存在。\n` +
         `资源包是构建产物，不在仓库里，先打包：\n` +
-        `  python3 tools/pack_game.py "<游戏目录>" frontend/static`
+        `  python3 tools/pack_game.py "<游戏目录>" softpal/games/${GAME_ID || "<游戏名>"}`
       );
     }
     throw new Error(`清单读取失败: HTTP ${response.status}`);
@@ -287,7 +290,7 @@ function readRangeSync(path, offset, length) {
 }
 
 // ---- 存档：wasm 无文件系统，存 localStorage ----
-const SAVE_PREFIX = "sena.save:";
+const SAVE_PREFIX = (!GAME_ID || IS_LEGACY_G1) ? "sena.save:" : `sena.save:${GAME_ID}:`;
 const SAVE_LIMIT = 4.5 * 1024 * 1024;
 
 function bytesToBase64(bytes) {
@@ -833,7 +836,7 @@ function applySaveSet(map) {
 }
 
 // ---- 槽位：整份存档放 IndexedDB（localStorage 只有 5MB，多槽位装不下） ----
-const SLOT_DB = "sena-slot-db";
+const SLOT_DB = (!GAME_ID || IS_LEGACY_G1) ? "sena-slot-db" : `sena-slot-db-${GAME_ID}`;
 const SLOT_STORE = "slots";
 let slotCache = [];
 let activeSlotId = null;
@@ -1125,7 +1128,48 @@ function applyManifestNls(manifest) {
   return forced;
 }
 
+async function showGamePicker() {
+  const loadingBox = document.getElementById("loading-box");
+  const picker = document.getElementById("game-picker");
+  const listEl = document.getElementById("game-list");
+  const titleEl = document.getElementById("overlay-title");
+  if (titleEl) titleEl.textContent = "SoftPAL 游戏库";
+  document.title = "SoftPAL 游戏库 · 浏览器版";
+  if (loadingBox) loadingBox.hidden = true;
+  if (picker) picker.hidden = false;
+  const hudToggle = document.getElementById("hud-toggle");
+  if (hudToggle) hudToggle.hidden = true;
+
+  let games = [];
+  try {
+    const resp = await fetch("./games/index.json", { cache: "no-cache" });
+    if (resp.ok) games = await resp.json();
+  } catch {}
+  if (!Array.isArray(games) || !games.length) {
+    listEl.innerHTML = `<div class="slot-empty">还没有打包的游戏。<br>运行：<code>python3 tools/pack_game.py "&lt;游戏目录&gt;" softpal/games/&lt;游戏名&gt;</code></div>`;
+    return;
+  }
+  listEl.innerHTML = "";
+  for (const g of games) {
+    const a = document.createElement("a");
+    a.className = "game-card";
+    a.href = `./?game=${encodeURIComponent(g.id)}`;
+    const mb = g.packed ? `${(g.packed / 1048576).toFixed(1)} MB` : "";
+    a.innerHTML = `
+      <div>
+        <div class="game-card-title">${escapeHtml(g.title || g.id)}</div>
+        <div class="game-card-meta">${escapeHtml(g.id)}${mb ? ` · ${mb}` : ""}</div>
+      </div>
+      <span class="game-card-arrow">›</span>`;
+    listEl.appendChild(a);
+  }
+}
+
 async function boot() {
+  if (!GAME_ID) {
+    await showGamePicker();
+    return;
+  }
   try {
     const manifest = await loadManifest();
     assertCodecSupport(manifest);
@@ -1188,6 +1232,7 @@ nlsSelect.addEventListener("change", () => {
 });
 
 document.getElementById("reload").addEventListener("click", () => window.location.reload());
+document.getElementById("switch-game")?.addEventListener("click", () => { window.location.href = "./"; });
 document.getElementById("rotate").addEventListener("click", () => setRotation(state.rotation + 90));
 document.getElementById("fullscreen").addEventListener("click", () => {
   if (document.fullscreenElement) document.exitFullscreen();

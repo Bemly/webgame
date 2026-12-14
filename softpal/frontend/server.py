@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -20,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
+GAMES_ROOT = os.path.abspath(os.path.join(WEB_ROOT, "..", "games"))
 CERT_DIR = os.path.join(WEB_ROOT, ".certs")
 
 _argv = sys.argv[1:]
@@ -131,9 +133,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self.do_GET()
 
+    def serve_games_index(self) -> None:
+        games = []
+        if os.path.isdir(GAMES_ROOT):
+            for entry in sorted(os.listdir(GAMES_ROOT)):
+                if entry.startswith("."):
+                    continue
+                mf_path = os.path.join(GAMES_ROOT, entry, "game.json")
+                if not os.path.isfile(mf_path):
+                    continue
+                try:
+                    mf = json.load(open(mf_path, encoding="utf-8"))
+                    games.append({
+                        "id": entry,
+                        "title": mf.get("title") or entry,
+                        "packed": mf.get("packed", 0),
+                        "raw": mf.get("raw", 0),
+                        "version": mf.get("version", ""),
+                        "nls": mf.get("nls", ""),
+                    })
+                except (OSError, ValueError):
+                    pass
+        body = json.dumps(games, ensure_ascii=False).encode("utf-8")
+        self.send_plain(200, body, "application/json; charset=utf-8")
+
     def do_GET(self) -> None:
         path = unquote(urlparse(self.path).path)
         rel = path.lstrip("/") or "index.html"
+        if rel == "games/index.json":
+            self.serve_games_index()
+            return
+        if rel.startswith("games/"):
+            sub = rel[len("games/"):]
+            full = os.path.abspath(os.path.join(GAMES_ROOT, sub))
+            if not full.startswith(GAMES_ROOT + os.sep) or not os.path.isfile(full):
+                self.send_plain(404, b"not found")
+                return
+            self.serve_file(full)
+            return
         full = os.path.abspath(os.path.join(WEB_ROOT, rel))
         if not full.startswith(WEB_ROOT + os.sep) and full != WEB_ROOT:
             self.send_plain(403, b"forbidden")

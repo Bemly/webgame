@@ -276,7 +276,7 @@ def main() -> None:
 
     root = os.path.abspath(args[0])
     outdir = os.path.abspath(args[1]) if len(args) > 1 else os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "frontend", "static")
+        os.path.join(os.path.dirname(__file__), "..", "games", os.path.basename(root.rstrip(os.sep)))
     )
     os.makedirs(outdir, exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="sena-pack-")
@@ -396,6 +396,28 @@ def main() -> None:
     }
     with open(os.path.join(outdir, "game.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, separators=(",", ":"))
+
+    # 若输出目录在 softpal/games/<slug> 下，同步刷新 games/index.json（便于纯静态托管无需后端）
+    games_parent = os.path.dirname(outdir)
+    if os.path.basename(games_parent) == "games":
+        idx = []
+        for entry in sorted(os.listdir(games_parent)):
+            mf_path = os.path.join(games_parent, entry, "game.json")
+            if os.path.isfile(mf_path):
+                try:
+                    mf = json.load(open(mf_path, encoding="utf-8"))
+                    idx.append({
+                        "id": entry,
+                        "title": mf.get("title") or entry,
+                        "packed": mf.get("packed", 0),
+                        "raw": mf.get("raw", 0),
+                        "version": mf.get("version", ""),
+                        "nls": mf.get("nls", ""),
+                    })
+                except (OSError, ValueError):
+                    pass
+        with open(os.path.join(games_parent, "index.json"), "w", encoding="utf-8") as fh:
+            json.dump(idx, fh, ensure_ascii=False, indent=2)
 
     print(f"\n[pack] 条目 {len(entries)}，唯一数据 {len(packed)} 份")
     print(f"[pack] 原始 {total_raw/1048576:.2f} MB -> 打包 {cursor/1048576:.2f} MB"

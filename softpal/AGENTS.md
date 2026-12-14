@@ -4,15 +4,16 @@
 
 ## 1. 项目布局
 
-- `frontend/`（1 号游戏）与 `frontend2/`（2 号）共享引擎：`pkg/`(wasm)、`main.js`、`index.html`、`style.css`、`server.py` 都是符号链接，只有 `static/`（game.spk+game.json）各自独立
-- `frontend2/` 端口 **8125**，`frontend/` 端口 **8123**；启动：`python3 frontend/server.py 8123 --http`（绑定 `*` 所有网卡）
+- `frontend/` 是纯公共前端 + 引擎壳（`pkg/`、`main.js`、`index.html`、`style.css`、`server.py`、`start.sh`、`.certs/`），不再存放单部游戏的 `static/`
+- 所有游戏资源包统一放在 `games/<游戏名>/`（如 `games/tenmao1/`、`games/tenmao2/`），各含 `game.spk` + `game.json`（均在 `.gitignore` 中）
+- **单端口（8123）托管全部游戏**：打开 `https://<IP>:8123/` 自动展示游戏库选择页，进入 `/?game=tenmao1` / `/?game=tenmao2` 启动对应游戏；OPFS 缓存、localStorage 存档与 IndexedDB 槽位按 `game` ID 隔离（`tenmao1` 保留旧存储键以兼容已有存档）
 - `tools/` 全部转换/打包/驱动脚本；`patches/softpal-rs/` 补丁链 + README；`upstream/softpal-rs/` 子模块（工作区故意保持 dirty，改动通过补丁表达）
 - 打包源目录：1 号=`/tmp/pg2`（同名会撞，2 号用 `/tmp/g2live`），改动前先从 live spk 反解（node zlib.brotliDecompressSync，见 `/tmp/extract_spk.js`）
 
 ## 2. 部署与访问（2026-12-06 定稿：全 HTTPS）
 
-- **两台服务器都跑 HTTPS**：`python3 server.py 8123`（不带 `--http` 即 TLS），证书 `frontend/.certs/server.{crt,key}`（本地 CA "Sena Local CA" 签发，SAN 含 localhost + 当前局域网 IP，有效期至 2029-03）。`frontend2/.certs` 是指向前者目录的软链
-- 局域网访问 `https://192.168.1.53:8123`（1 号）/ `https://192.168.1.53:8125`（2 号）；设备首次访问需安装信任 `frontend/.certs/ca.crt`（iOS：装描述文件+开信任；macOS：钥匙串信任；Android：设置里装 CA）
+- **单台服务器全 HTTPS**：`python3 frontend/server.py 8123`（不带 `--http` 即 TLS），证书 `frontend/.certs/server.{crt,key}`（本地 CA "Sena Local CA" 签发，SAN 含 localhost + 当前局域网 IP，有效期至 2029-03）
+- 局域网访问 `https://192.168.1.53:8123/`（游戏选择页）或直达 `https://192.168.1.53:8123/?game=tenmao1` / `?game=tenmao2`；设备首次访问需安装信任 `frontend/.certs/ca.crt`（iOS：装描述文件+开信任；macOS：钥匙串信任；Android：设置里装 CA）
 - **换局域网 IP 或证书过期 → 重跑 `scripts/gen-cert.sh`**（会重签 CA，设备要重装 ca.crt）
 - 历史：曾用 `--http` 跑，浏览器 HTTPS-Only 模式对局域网 IP 自动升级 https → `SSL_ERROR_RX_RECORD_TOO_LONG`——这正是改全 HTTPS 的原因；`127.0.0.1`/`localhost` 豁免升级所以本地一直没暴露
 - **WorkBuddy 面板预览是 Chromium 内核：打不开游戏（brotli 解码失败）且对自签证书敏感**——判断游戏好坏一律以 Firefox/Zen 实开为准
