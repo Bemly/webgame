@@ -1,0 +1,875 @@
+<!doctype html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <meta name="viewport"
+    content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%23111'/><text x='8' y='12' text-anchor='middle' font-size='11' fill='%23d44'>B</text></svg>">
+  <title>BLACK SOULS — URGE WebGPU</title>
+  <style>
+    :root {
+      --bg: #080808;
+      --panel: rgba(20, 20, 22, 0.92);
+      --border: rgba(255, 255, 255, 0.22);
+      --accent: #c83e3e;
+      --text: #eee;
+    }
+
+    html, body {
+      background-color: var(--bg);
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      color: var(--text);
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    body.mobile-mode {
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .spinner {
+      height: 44px;
+      width: 44px;
+      margin: 0 auto;
+      animation: rotation 0.8s linear infinite;
+      border-left: 8px solid rgb(180, 40, 40);
+      border-right: 8px solid rgb(180, 40, 40);
+      border-bottom: 8px solid rgb(180, 40, 40);
+      border-top: 8px solid rgb(240, 210, 170);
+      border-radius: 100%;
+    }
+
+    @keyframes rotation {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    #spinner {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      opacity: 0.75;
+      pointer-events: none;
+      z-index: 15;
+    }
+
+    #canvas {
+      background-color: black;
+      padding: 0;
+      margin: 0;
+      display: block;
+      border: 0 none;
+      outline: none;
+      max-width: 100vw;
+      max-height: 100vh;
+    }
+
+    #canvas.pixelated {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+
+    #status {
+      background-color: rgba(20, 20, 20, 0.85);
+      border: 1px solid var(--border);
+      position: fixed;
+      bottom: 8px;
+      left: 8px;
+      color: #eee;
+      padding: 6px 12px;
+      border-radius: 4px;
+      max-width: calc(100vw - 120px);
+      max-height: 36vh;
+      overflow: auto;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      z-index: 15;
+      pointer-events: none;
+    }
+
+    #toolbar {
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 6px;
+      z-index: 30;
+      opacity: 0.55;
+      transition: opacity 0.2s;
+    }
+
+    #toolbar:hover,
+    #toolbar.pinned {
+      opacity: 1;
+    }
+
+    #toolbar button {
+      background: rgba(24, 24, 26, 0.88);
+      color: #eee;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+    }
+
+    #toolbar button:hover {
+      background: rgba(60, 60, 66, 0.94);
+    }
+
+    #toolbar button.active {
+      background: var(--accent);
+      border-color: rgba(255, 190, 190, 0.6);
+      color: #fff;
+    }
+
+    /* Settings Popover */
+    #settings-panel {
+      display: none;
+      position: fixed;
+      top: 46px;
+      right: 10px;
+      width: min(320px, calc(100vw - 20px));
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      box-sizing: border-box;
+      z-index: 40;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+      font-size: 13px;
+    }
+
+    #settings-panel.open {
+      display: block;
+    }
+
+    #settings-panel h3 {
+      margin: 0 0 10px 0;
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .setting-row {
+      margin-bottom: 10px;
+    }
+
+    .setting-row label {
+      display: block;
+      font-size: 12px;
+      color: #bbb;
+      margin-bottom: 4px;
+    }
+
+    .setting-row select,
+    .setting-row input[type="number"] {
+      width: 100%;
+      box-sizing: border-box;
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .setting-row select option {
+      background: #18181b;
+      color: #eee;
+    }
+
+    .custom-res-grid {
+      display: none;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 6px;
+      align-items: center;
+      margin-top: 6px;
+    }
+
+    .custom-res-grid.show {
+      display: grid;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #ddd;
+      margin-top: 6px;
+      cursor: pointer;
+    }
+
+    .res-meta {
+      font-size: 11px;
+      color: #999;
+      margin-top: 6px;
+    }
+
+    /* Mobile Virtual Gamepad Overlay */
+    #mobile-controls {
+      display: none;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 25;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    body.mobile-mode #mobile-controls {
+      display: block;
+    }
+
+    body.mobile-mode #status {
+      top: 10px;
+      bottom: auto;
+      left: 10px;
+      max-width: 52vw;
+    }
+
+    body.mobile-mode #spinner {
+      top: 52px;
+      bottom: auto;
+      right: 16px;
+    }
+
+    .pad-zone {
+      position: fixed;
+      pointer-events: auto;
+      touch-action: none;
+    }
+
+    /* D-Pad (Bottom-Left) */
+    #dpad-zone {
+      left: max(16px, env(safe-area-inset-left, 16px));
+      bottom: max(20px, env(safe-area-inset-bottom, 20px));
+      width: 156px;
+      height: 156px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      position: fixed;
+    }
+
+    .dpad-btn {
+      position: absolute;
+      width: 50px;
+      height: 50px;
+      border-radius: 12px;
+      background: rgba(30, 30, 36, 0.68);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      color: rgba(255, 255, 255, 0.88);
+      font-size: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      transition: background 0.06s, transform 0.06s;
+    }
+
+    .dpad-btn.pressed {
+      background: rgba(200, 62, 62, 0.85);
+      transform: scale(0.93);
+    }
+
+    #dpad-up    { left: 53px; top: 4px; }
+    #dpad-down  { left: 53px; bottom: 4px; }
+    #dpad-left  { left: 4px;  top: 53px; }
+    #dpad-right { right: 4px; top: 53px; }
+
+    /* Action Cluster (Bottom-Right) */
+    #action-zone {
+      right: max(16px, env(safe-area-inset-right, 16px));
+      bottom: max(20px, env(safe-area-inset-bottom, 20px));
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 10px;
+    }
+
+    .action-row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .vbtn {
+      min-width: 56px;
+      height: 56px;
+      border-radius: 50%;
+      background: rgba(30, 30, 36, 0.72);
+      border: 1.5px solid rgba(255, 255, 255, 0.28);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      line-height: 1.1;
+      backdrop-filter: blur(4px);
+      touch-action: none;
+      cursor: pointer;
+    }
+
+    .vbtn small {
+      font-size: 10px;
+      font-weight: 400;
+      opacity: 0.78;
+    }
+
+    .vbtn.primary {
+      width: 68px;
+      height: 68px;
+      background: rgba(185, 48, 48, 0.78);
+      border-color: rgba(255, 185, 185, 0.55);
+    }
+
+    .vbtn.pill {
+      min-width: 52px;
+      height: 36px;
+      border-radius: 18px;
+      padding: 0 12px;
+      font-size: 12px;
+    }
+
+    .vbtn.pressed,
+    .vbtn.toggled {
+      background: rgba(220, 72, 72, 0.92);
+      border-color: #fff;
+      transform: scale(0.94);
+    }
+
+    #webgpu-error {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: #111;
+      color: #f3f3f3;
+      z-index: 100;
+      padding: 32px;
+      box-sizing: border-box;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      text-align: center;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="webgpu-error">
+    <h2>WebGPU Unavailable</h2>
+    <p id="webgpu-error-msg">URGE WASM requires a browser with WebGPU in a secure context (HTTPS or localhost).</p>
+  </div>
+
+  <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+  <figure style="overflow:visible;" id="spinner">
+    <div class="spinner"></div>
+  </figure>
+  <div id="status" role="status">Loading...</div>
+
+  <div id="toolbar">
+    <button id="btn-mobile" type="button" title="切换手机触屏按键">📱 手机模式</button>
+    <button id="btn-settings" type="button" title="分辨率与画面设置">⚙ 分辨率</button>
+    <button id="btn-export" type="button" title="导出 IndexedDB 存档">导出存档</button>
+    <button id="btn-import" type="button" title="导入 Save*.rvdata2 存档">导入存档</button>
+    <button id="btn-fullscreen" type="button" title="全屏 (Alt+Enter)">全屏</button>
+    <input id="import-input" type="file" accept=".rvdata2,.sav" multiple hidden>
+  </div>
+
+  <div id="settings-panel" role="dialog" aria-label="显示与分辨率设置">
+    <h3>
+      <span>显示与分辨率</span>
+      <button id="btn-close-settings" type="button" style="background:none;border:none;color:#aaa;cursor:pointer;font-size:16px;">✕</button>
+    </h3>
+    <div class="setting-row">
+      <label for="res-preset">分辨率预设</label>
+      <select id="res-preset">
+        <option value="fit-43">默认 640×480 (4:3 适配窗口)</option>
+        <option value="native-640">原尺寸 640×480 (1:1)</option>
+        <option value="1080p-43">1080p 4:3 (1440×1080)</option>
+        <option value="1080p">1080p 宽屏 (1920×1080)</option>
+        <option value="screen">屏幕大小 (铺满当前窗口)</option>
+        <option value="custom">自定义分辨率</option>
+      </select>
+      <div id="custom-res-grid" class="custom-res-grid">
+        <input id="custom-w" type="number" min="320" max="3840" step="10" value="1280" placeholder="宽">
+        <span style="color:#888">×</span>
+        <input id="custom-h" type="number" min="240" max="2160" step="10" value="960" placeholder="高">
+      </div>
+      <label class="checkbox-row">
+        <input id="chk-native-resize" type="checkbox" checked>
+        <span>真实引擎分辨率 (Graphics.resize_screen，不拉伸)</span>
+      </label>
+      <label class="checkbox-row">
+        <input id="chk-keep-aspect" type="checkbox" checked>
+        <span>保持画面比例 (防拉伸)</span>
+      </label>
+      <label class="checkbox-row">
+        <input id="chk-pixelated" type="checkbox">
+        <span>像素锐化 (Pixelated)</span>
+      </label>
+      <div id="res-meta" class="res-meta"></div>
+    </div>
+  </div>
+
+  <!-- Mobile Virtual Gamepad Overlay -->
+  <div id="mobile-controls" aria-hidden="true">
+    <div id="dpad-zone" class="pad-zone">
+      <div id="dpad-up" class="dpad-btn">▲</div>
+      <div id="dpad-down" class="dpad-btn">▼</div>
+      <div id="dpad-left" class="dpad-btn">◀</div>
+      <div id="dpad-right" class="dpad-btn">▶</div>
+    </div>
+    <div id="action-zone" class="pad-zone">
+      <div class="action-row">
+        <button class="vbtn pill" data-key="q" type="button">Q 上页</button>
+        <button class="vbtn pill" data-key="w" type="button">W 下页</button>
+        <button class="vbtn pill" id="vbtn-dash" type="button">冲刺</button>
+      </div>
+      <div class="action-row">
+        <button class="vbtn" data-key="Escape" type="button">X<small>取消/菜单</small></button>
+        <button class="vbtn primary" data-key="Enter" type="button">Z<small>确认</small></button>
+      </div>
+    </div>
+  </div>
+
+  <script type="text/javascript">
+    if (!navigator.gpu) {
+      var errEl = document.getElementById("webgpu-error");
+      errEl.style.display = "flex";
+      document.getElementById("webgpu-error-msg").textContent =
+        "navigator.gpu is undefined. URGE WASM requires WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+) over HTTPS or localhost.";
+    }
+  </script>
+
+  <script type="text/javascript">
+    // 单源托管（/bs1/、/bs2/ 共用同一个 origin）时给 IndexedDB 存档库做隔离；
+    // 旧的多端口托管下这里是空字符串，行为完全不变。
+    window.URGE_GAME_SLUG = (location.pathname.match(/\/(bs[0-9]+)\//) || ["", ""])[1];
+  </script>
+  <script type="text/javascript" src="async_mapping.js"></script>
+  <script type="text/javascript" src="urge-helper.js"></script>
+
+  <script type="text/javascript">
+    const canvasElement = document.getElementById('canvas');
+    const toolbarEl = document.getElementById('toolbar');
+    const settingsPanel = document.getElementById('settings-panel');
+    const resPresetEl = document.getElementById('res-preset');
+    const customResGrid = document.getElementById('custom-res-grid');
+    const customWEl = document.getElementById('custom-w');
+    const customHEl = document.getElementById('custom-h');
+    const chkNativeResize = document.getElementById('chk-native-resize');
+    const chkKeepAspect = document.getElementById('chk-keep-aspect');
+    const chkPixelated = document.getElementById('chk-pixelated');
+    const resMetaEl = document.getElementById('res-meta');
+    const btnMobile = document.getElementById('btn-mobile');
+    const btnSettings = document.getElementById('btn-settings');
+
+    // Persisted display & mobile preferences
+    const PREF_KEY = 'urge_bs_prefs_v1';
+    const isCoarsePointer = () =>
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      ('ontouchstart' in window && window.innerWidth <= 960);
+
+    function loadPrefs() {
+      const defaults = {
+        preset: 'fit-43',
+        customW: 1280,
+        customH: 960,
+        nativeResize: true,
+        keepAspect: true,
+        pixelated: false,
+        mobileMode: isCoarsePointer(),
+      };
+      try {
+        return Object.assign(defaults, JSON.parse(localStorage.getItem(PREF_KEY) || '{}'));
+      } catch {
+        return defaults;
+      }
+    }
+
+    const prefs = loadPrefs();
+    function savePrefs() {
+      try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch {}
+    }
+
+    // Apply initial UI state
+    resPresetEl.value = prefs.preset;
+    customWEl.value = String(prefs.customW);
+    customHEl.value = String(prefs.customH);
+    chkNativeResize.checked = prefs.nativeResize !== false;
+    chkKeepAspect.checked = !!prefs.keepAspect;
+    chkPixelated.checked = !!prefs.pixelated;
+
+    function applyMobileMode() {
+      document.body.classList.toggle('mobile-mode', !!prefs.mobileMode);
+      btnMobile.classList.toggle('active', !!prefs.mobileMode);
+      toolbarEl.classList.toggle('pinned', !!prefs.mobileMode || settingsPanel.classList.contains('open'));
+    }
+    applyMobileMode();
+
+    let lastRequestedNative = '';
+    function requestNativeResize(w, h) {
+      w = Math.max(320, Math.min(3840, Math.round(w)));
+      h = Math.max(240, Math.min(2160, Math.round(h)));
+      const key = w + 'x' + h;
+      if (key === lastRequestedNative) return;
+      const fs = (window.Module && window.Module.FS) || (typeof FS !== 'undefined' ? FS : null);
+      if (!fs) return;
+      try {
+        fs.writeFile('/tmp/urge_cmd.txt', `resize:${w},${h}`);
+        lastRequestedNative = key;
+      } catch {}
+    }
+
+    function computeTargetDims() {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      switch (prefs.preset) {
+        case 'native-640': return [640, 480];
+        case '1080p-43':   return [1440, 1080];
+        case '1080p':      return [1920, 1080];
+        case 'screen':     return [Math.max(320, vw), Math.max(240, vh)];
+        case 'custom':     return [
+          Math.max(320, Math.min(3840, Number(prefs.customW) || 1280)),
+          Math.max(240, Math.min(2160, Number(prefs.customH) || 960)),
+        ];
+        case 'fit-43':
+        default:           return [640, 480];
+      }
+    }
+
+    function fitCanvas() {
+      const [wantW, wantH] = computeTargetDims();
+      if (prefs.nativeResize) {
+        requestNativeResize(wantW, wantH);
+      } else {
+        requestNativeResize(640, 480);
+      }
+
+      const gameW = canvasElement.width || 640;
+      const gameH = canvasElement.height || 480;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+
+      let targetW = prefs.nativeResize ? gameW : wantW;
+      let targetH = prefs.nativeResize ? gameH : wantH;
+
+      if (prefs.preset === 'fit-43') {
+        const s = Math.min(vw / gameW, vh / gameH);
+        targetW = gameW * s;
+        targetH = gameH * s;
+      } else if (targetW > vw || targetH > vh) {
+        const down = Math.min(vw / targetW, vh / targetH);
+        targetW *= down;
+        targetH *= down;
+      }
+
+      if (prefs.keepAspect && !prefs.nativeResize && prefs.preset !== 'fit-43') {
+        const s = Math.min(targetW / gameW, targetH / gameH);
+        targetW = gameW * s;
+        targetH = gameH * s;
+      }
+
+      const w = Math.max(1, Math.round(targetW));
+      const h = Math.max(1, Math.round(targetH));
+      canvasElement.style.width = w + 'px';
+      canvasElement.style.height = h + 'px';
+      canvasElement.classList.toggle('pixelated', !!prefs.pixelated);
+      customResGrid.classList.toggle('show', prefs.preset === 'custom');
+      resMetaEl.textContent = `引擎内部 ${gameW}×${gameH} → 页面显示 ${w}×${h} (窗口 ${vw}×${vh})`;
+    }
+
+    resPresetEl.addEventListener('change', () => {
+      prefs.preset = resPresetEl.value;
+      savePrefs();
+      fitCanvas();
+    });
+
+    chkNativeResize.addEventListener('change', () => {
+      prefs.nativeResize = chkNativeResize.checked;
+      lastRequestedNative = '';
+      savePrefs();
+      fitCanvas();
+    });
+
+    for (const el of [customWEl, customHEl]) {
+      el.addEventListener('change', () => {
+        prefs.customW = Math.max(320, Math.min(3840, Number(customWEl.value) || 1280));
+        prefs.customH = Math.max(240, Math.min(2160, Number(customHEl.value) || 960));
+        savePrefs();
+        fitCanvas();
+      });
+    }
+
+    chkKeepAspect.addEventListener('change', () => {
+      prefs.keepAspect = chkKeepAspect.checked;
+      savePrefs();
+      fitCanvas();
+    });
+
+    chkPixelated.addEventListener('change', () => {
+      prefs.pixelated = chkPixelated.checked;
+      savePrefs();
+      fitCanvas();
+    });
+
+    btnMobile.addEventListener('click', () => {
+      prefs.mobileMode = !prefs.mobileMode;
+      savePrefs();
+      applyMobileMode();
+      canvasElement.focus();
+    });
+
+    btnSettings.addEventListener('click', () => {
+      settingsPanel.classList.toggle('open');
+      btnSettings.classList.toggle('active', settingsPanel.classList.contains('open'));
+      applyMobileMode();
+      fitCanvas();
+    });
+
+    document.getElementById('btn-close-settings').addEventListener('click', () => {
+      settingsPanel.classList.remove('open');
+      btnSettings.classList.remove('active');
+      applyMobileMode();
+    });
+
+    function toggleFullscreen() {
+      if (!document.fullscreenEnabled) return;
+      const request = document.fullscreenElement
+        ? document.exitFullscreen()
+        : document.body.requestFullscreen();
+      request.catch(error => console.warn('Could not toggle fullscreen:', error));
+    }
+
+    document.getElementById('btn-fullscreen').addEventListener('click', toggleFullscreen);
+
+    document.getElementById('btn-export').addEventListener('click', async () => {
+      if (!window.urgeSaves) return;
+      const list = await window.urgeSaves.list();
+      if (!list.length) {
+        alert('当前 IndexedDB 中还没有存档。');
+        return;
+      }
+      for (const item of list) {
+        const blob = await window.urgeSaves.exportFile(item.path);
+        if (!blob) continue;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = item.path.replace(/^\/+/, '');
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      }
+    });
+
+    const importInput = document.getElementById('import-input');
+    document.getElementById('btn-import').addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', async () => {
+      if (!window.urgeSaves || !importInput.files.length) return;
+      for (const file of importInput.files) {
+        const buf = await file.arrayBuffer();
+        await window.urgeSaves.importFile(file.name, buf);
+      }
+      alert('已导入 ' + importInput.files.length + ' 个存档。如已在读档界面请刷新页面。');
+      importInput.value = '';
+    });
+
+    // Alt+Enter fullscreen shortcut
+    const fullscreenShortcutKeys = new Set();
+    window.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      if (!event.repeat && !event.isComposing && event.altKey &&
+          !event.ctrlKey && !event.shiftKey && !event.metaKey &&
+          !event.getModifierState('AltGraph')) {
+        fullscreenShortcutKeys.add(event.code);
+        toggleFullscreen();
+      }
+      if (fullscreenShortcutKeys.has(event.code)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
+    window.addEventListener('keyup', (event) => {
+      if (fullscreenShortcutKeys.delete(event.code)) event.stopPropagation();
+    }, true);
+    window.addEventListener('blur', () => fullscreenShortcutKeys.clear());
+
+    window.addEventListener('resize', fitCanvas);
+    let lastCanvasSize = '';
+    function watchCanvasSize() {
+      const size = canvasElement.width + 'x' + canvasElement.height;
+      if (size !== lastCanvasSize) {
+        lastCanvasSize = size;
+        fitCanvas();
+      }
+      requestAnimationFrame(watchCanvasSize);
+    }
+    requestAnimationFrame(watchCanvasSize);
+    fitCanvas();
+
+    canvasElement.addEventListener('pointerdown', () => canvasElement.focus());
+
+    // === Virtual Keyboard Dispatcher for Mobile Controls ===
+    const KEY_META = {
+      ArrowUp:    { code: 'ArrowUp',    keyCode: 38 },
+      ArrowDown:  { code: 'ArrowDown',  keyCode: 40 },
+      ArrowLeft:  { code: 'ArrowLeft',  keyCode: 37 },
+      ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+      Enter:      { code: 'Enter',      keyCode: 13 },
+      Escape:     { code: 'Escape',     keyCode: 27 },
+      Shift:      { code: 'ShiftLeft',  keyCode: 16 },
+      q:          { code: 'KeyQ',       keyCode: 81 },
+      w:          { code: 'KeyW',       keyCode: 87 },
+    };
+
+    const heldKeys = new Set();
+    function sendVirtualKey(key, down) {
+      const meta = KEY_META[key];
+      if (!meta) return;
+      if (down && heldKeys.has(key)) return;
+      if (!down && !heldKeys.has(key)) return;
+      if (down) heldKeys.add(key); else heldKeys.delete(key);
+
+      const ev = new KeyboardEvent(down ? 'keydown' : 'keyup', {
+        key,
+        code: meta.code,
+        keyCode: meta.keyCode,
+        which: meta.keyCode,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(ev, 'keyCode', { get: () => meta.keyCode });
+      Object.defineProperty(ev, 'which', { get: () => meta.keyCode });
+      canvasElement.dispatchEvent(ev);
+      window.dispatchEvent(ev);
+    }
+
+    function releaseAllVirtualKeys() {
+      for (const k of Array.from(heldKeys)) sendVirtualKey(k, false);
+      for (const id of ['dpad-up', 'dpad-down', 'dpad-left', 'dpad-right']) {
+        document.getElementById(id).classList.remove('pressed');
+      }
+      dashToggled = false;
+      dashBtn.classList.remove('toggled');
+    }
+    window.addEventListener('blur', releaseAllVirtualKeys);
+
+    // D-Pad slide-to-steer support
+    const dpadZone = document.getElementById('dpad-zone');
+    const dpadEls = {
+      ArrowUp: document.getElementById('dpad-up'),
+      ArrowDown: document.getElementById('dpad-down'),
+      ArrowLeft: document.getElementById('dpad-left'),
+      ArrowRight: document.getElementById('dpad-right'),
+    };
+    let dpadPointerId = null;
+
+    function updateDpadFromPoint(clientX, clientY) {
+      const rect = dpadZone.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const dx = clientX - cx;
+      const dy = clientY - cy;
+      const dead = 14;
+      const active = new Set();
+      if (Math.hypot(dx, dy) >= dead) {
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          active.add(dx > 0 ? 'ArrowRight' : 'ArrowLeft');
+        } else {
+          active.add(dy > 0 ? 'ArrowDown' : 'ArrowUp');
+        }
+      }
+      for (const dir of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+        const on = active.has(dir);
+        dpadEls[dir].classList.toggle('pressed', on);
+        sendVirtualKey(dir, on);
+      }
+    }
+
+    dpadZone.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      dpadPointerId = e.pointerId;
+      dpadZone.setPointerCapture(e.pointerId);
+      canvasElement.focus();
+      updateDpadFromPoint(e.clientX, e.clientY);
+    });
+    dpadZone.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== dpadPointerId) return;
+      e.preventDefault();
+      updateDpadFromPoint(e.clientX, e.clientY);
+    });
+    const endDpad = (e) => {
+      if (e.pointerId !== dpadPointerId) return;
+      dpadPointerId = null;
+      for (const dir of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+        dpadEls[dir].classList.remove('pressed');
+        sendVirtualKey(dir, false);
+      }
+    };
+    dpadZone.addEventListener('pointerup', endDpad);
+    dpadZone.addEventListener('pointercancel', endDpad);
+
+    // Action buttons (hold)
+    document.querySelectorAll('#action-zone .vbtn[data-key]').forEach((btn) => {
+      const key = btn.getAttribute('data-key');
+      const down = (e) => {
+        e.preventDefault();
+        btn.setPointerCapture(e.pointerId);
+        btn.classList.add('pressed');
+        canvasElement.focus();
+        sendVirtualKey(key, true);
+      };
+      const up = (e) => {
+        e.preventDefault();
+        btn.classList.remove('pressed');
+        sendVirtualKey(key, false);
+      };
+      btn.addEventListener('pointerdown', down);
+      btn.addEventListener('pointerup', up);
+      btn.addEventListener('pointercancel', up);
+    });
+
+    // Dash (Shift) toggle button — tap to toggle sprint lock on mobile
+    const dashBtn = document.getElementById('vbtn-dash');
+    let dashToggled = false;
+    dashBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      dashToggled = !dashToggled;
+      dashBtn.classList.toggle('toggled', dashToggled);
+      canvasElement.focus();
+      sendVirtualKey('Shift', dashToggled);
+    });
+  </script>
+  <script async type="text/javascript" src="Game.js"></script>
+  <script defer type="text/javascript" src="urge-tools.js"></script>
+</body>
+
+</html>
