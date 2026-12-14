@@ -83,7 +83,7 @@
 - **解决**：
   1. `sw.js` 接入 **Cache API（`qc-avfp-${PAK_VERSION}`）** 持久化缓存每张已合成的 AVFP 结果，同时 WebP 编码质量调为 `0.88` 提速，二次命中 `< 1 ms`。
   2. `shell.js` 新增 `initImageDecodeOptimizer()`：通过 `MutationObserver` 给游戏内所有 `<img>` 强制加 `decoding="async"`，并维护一个 24 张立绘/场景的 `Image()` + `.decode()` LRU 常驻池。
-  3. **关键（Gecko 专治）**：`web/shell.css` 对 `.character .character_image .image` 和 `.scene_image` 加上 `will-change: transform;`。原游戏菜单卡片 hover 会做 `transform: scale(1.5) → scale(1.4)` 过渡，Firefox/Gecko 在未提升独立 WebRender 图层时，会对过渡的每一中间帧按新缩放像素尺寸重新软解一遍 `1024×2048` AVIF（单次 hover 触发 4 次 `126–167 ms` `Image Paint`！）；加上 `will-change: transform` 后整段缩放完全交给 GPU 合成器执行，不再触发主线程重解。
+  3. **核心根因（Gecko 实测调用栈证实）**：原游戏首页菜单卡片 CSS（`index-de230607.css:4249-4254`）写了 `.container[data-v-a269499a] { transition: flex 0.1s; }` 和 `:hover { flex: 1.2; }`。鼠标每次划过任意一张卡片，同一 `flex` 行里的 **全部 8 张立绘卡片** 的布局宽度 `width: 100%` 会在每一动画帧同时变化；在 Firefox/Gecko 中，`<img>` 布局宽度一旦变化，`will-change: transform` 无法阻止重解，`WebRender display list` 会在单帧内同步触发全部 7–8 张 `1024×2048` AVIF 的 `DecodePool::SyncRunIfPossible`（每张 45–160ms，合计 300–700ms/帧）。在 `web/shell.css` 用 `.container[data-v-a269499a] { transition: background 0.1s !important; }` + `:hover { flex: 1 !important; }` 去掉 `flex` 布局重排动画（保留蓝色光晕、`filter` 高亮、表情切换与 GPU `transform` 缩放）即可根治。
 
 ---
 
