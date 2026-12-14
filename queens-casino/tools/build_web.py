@@ -38,12 +38,49 @@ SLOT_FILENAME_RE = re.compile(r"^(?:auto)?save[1-3]\.json$")
 
 SKIP_FILENAMES = {"desktop.ini", "Thumbs.db", ".DS_Store"}
 UNUSED_REL_PATHS = {
+    # Unreferenced audio
     "sounds/bgm/chara5_2.mp3",
     "sounds/se/scene_208.mp3",
+    "sounds/se/turn_start.ogg",
+    # Unreferenced marketing / title / misc images
     "images/queens/ogp.png",
     "images/queens/etc/senden.png",
+    "images/queens/etc/title.png",
     "images/queens/etc/title_thin.png",
     "images/queens/backgrounds/title_43.png",
+    # Unreferenced / cut CG scene frames (0 references in scenes & scene_says masterdata)
+    "scenes/scene12_1.png",
+    "scenes/scene12_2.png",
+    "scenes/scene13_1.png",
+    "scenes/scene14_1.png",
+    "scenes/scene41_11.png",
+    "scenes/scene42_4.png",
+    "scenes/scene42_8.png",
+    "scenes/scene42_9.png",
+    "scenes/scene42_10.png",
+    "scenes/scene83_0.png",
+    # Unreferenced icon GIFs (0 references in skills/buffs/achievements/fieldEffects/static UI)
+    "images/queens/icons/armor.gif",
+    "images/queens/icons/book.gif",
+    "images/queens/icons/bow.gif",
+    "images/queens/icons/card3.gif",
+    "images/queens/icons/dark.gif",
+    "images/queens/icons/diffuse.gif",
+    "images/queens/icons/feather.gif",
+    "images/queens/icons/fill.gif",
+    "images/queens/icons/fire.gif",
+    "images/queens/icons/heal_ii.gif",
+    "images/queens/icons/instant.gif",
+    "images/queens/icons/kama.gif",
+    "images/queens/icons/massive.gif",
+    "images/queens/icons/nasu.gif",
+    "images/queens/icons/negi.gif",
+    "images/queens/icons/piman.gif",
+    "images/queens/icons/postpone.gif",
+    "images/queens/icons/potion.gif",
+    "images/queens/icons/rabbit.gif",
+    "images/queens/icons/skill.gif",
+    "images/queens/icons/unlock.gif",
 }
 WEB_FILES = ("shim.js", "shell.js", "shell.css")
 
