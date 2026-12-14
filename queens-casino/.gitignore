@@ -1,0 +1,11 @@
+# Ignore raw extracted game assets, build output, and Python caches
+raw/
+dist/
+__pycache__/
+*.pyc
+*.asar
+*.exe
+*.dll
+*.node
+.DS_Store
+node_modules/
