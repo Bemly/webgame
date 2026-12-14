@@ -23,6 +23,7 @@
 queens-casino/
 ├── tools/
 │   └── build_web.py       # 资源提取、路径修补、音频转码与 dist/ 生成
+│   └── pack_xip.py        # 将 dist/ 打成单个 queen.xip + Service Worker 加载壳（dist-pak/）
 ├── web/
 │   ├── shim.js            # Electron/Steam 兼容层与 AudioContext 手势解锁
 │   ├── shell.js           # 悬浮 HUD、存档管理、视口缩放与长按右键适配
@@ -56,6 +57,15 @@ python3 tools/build_web.py --asar "<Steam路径>/Queens Casino/resources/app.asa
 ```
 
 构建完成后会在 `queens-casino/dist/` 生成完整的纯静态站点（默认启用对齐 `softpal` 的资源压缩流水线：1,735 张 PNG → AVIF `q=55/aq=80/speed=4`、MP3 重压、字体按游戏字符裁剪、`brotli -q 11` 预压；v1.4.0 补丁完整版可从约 960 MB 压缩至约 **144.5 MB**，并带 `raw/compress_cache/` 落盘缓存），可直接由本地脚本启动或部署至任意静态文件托管服务。如需关闭压缩可加 `--no-compress`。
+
+### 单文件资源包打包（`queen.xip`，零膨胀 Range 按需加载）
+如需把近 2,000 个零散静态文件合并成**单个资源包 `queen.xip`（约 141 MB）** + 极简 `index.html` / `sw.js`（通过 Service Worker + HTTP `Range` 按需分段读取，支持 `?pak=<自定义URL>`）：
+
+```bash
+cd queens-casino
+python3 tools/pack_xip.py                 # 输出 dist-pak/{index.html, sw.js, queen.xip}
+python3 web/server.py --dir dist-pak --port 8080
+```
 
 ### 固定内置 PC 存档槽位（可选）
 构建时若存在 `raw/save/save3.json`，默认会将其以只读形式内嵌为 `dist/web/pinned_save.js` 并固定到 **手动存档 3 (`save3.json`)**（不可被误覆盖或删除，任何浏览器/无痕模式下打开即可直接在游戏内或「Web 工具」中加载）：

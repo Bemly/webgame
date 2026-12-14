@@ -1,6 +1,7 @@
 # Ignore raw extracted game assets, build output, and Python caches
 raw/
 dist/
+dist-pak/
 __pycache__/
 *.pyc
 *.asar
