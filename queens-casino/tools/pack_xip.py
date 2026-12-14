@@ -408,6 +408,12 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
           }
           await loadScript('./web/shim.js', false);
           await loadScript('__JS_PATH__', true);
+          if (document.readyState !== 'loading') {
+            const winEl = document.getElementById('window');
+            if (winEl && winEl.childElementCount === 0) {
+              document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
+            }
+          }
           await loadScript('./web/shell.js', false);
 
           if (loaderEl && loaderEl.parentNode) loaderEl.parentNode.removeChild(loaderEl);
