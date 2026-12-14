@@ -80,7 +80,18 @@ python3 tools/pack_game.py "<游戏目录路径>" [输出目录] [--pal-dll=<Pal
 
 **必须**使用支持 `DecompressionStream('brotli')` 的浏览器（Firefox / Zen 原生支持；Chrome / Edge 暂不支持）。
 
-## 5. 部署
+## 5. 单文件 .xip 分发（可选）
+
+如果需要把整部游戏（公共前端 + WASM + `game.spk`）打成零膨胀单文件 `.xip` 丢到 Release / 对象存储：
+
+```bash
+python3 tools/pack_xip.py tenmao1 --name tenmao.xip --out dist-pak
+python3 tools/pack_xip.py tenmao2 --name tenmao2.xip --out dist-pak --no-loader
+```
+
+产出 `dist-pak/` 下的 `tenmao.xip` / `tenmao2.xip` + `index.html` + `sw.js`（Service Worker 自动透传 Range 分片并用 `DecompressionStream('brotli')` 解压 `.wasm`/`.js`）。支持 `?pak=tenmao2.xip` 或远程 `.xip` URL。
+
+## 6. 部署
 
 把 `frontend/` 整个目录上传到静态托管，要求：
 

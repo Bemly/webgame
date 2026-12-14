@@ -6,6 +6,7 @@ __pycache__/
 /softpal/frontend/pkg/
 /softpal/frontend/static/
 /softpal/games/
+/softpal/dist-pak/
 
 # softpal 资源（运行时由本地生成）
 /softpal/**/*.pac
