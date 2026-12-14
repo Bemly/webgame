@@ -92,6 +92,7 @@ SW_JS_TEMPLATE = r"""/* Queens Casino QPK2 (.xip) Range + Brotli + AVFP Service 
 
 const DEFAULT_PAK = __PAK_NAME_JSON__;
 const PAK_VERSION = __PAK_VERSION_JSON__;
+const AVFP_CACHE_NAME = 'qc-avfp-' + PAK_VERSION;
 const MAGIC = 'QPK2';
 const METHOD_RAW = 0;
 const METHOD_BROTLI = 2;
@@ -105,6 +106,8 @@ let indexMap = null;
 const BASE_LRU_MAX = 16;
 const baseBitmapCache = new Map();
 const baseBitmapPending = new Map();
+// Deduplicate concurrent AVFP composites for the same rel path
+const avfpPending = new Map();
 
 function readUint32LE(view, offset) {
   return view.getUint32(offset, true);
@@ -194,33 +197,60 @@ async function getBaseBitmap(files, basePath) {
   return p;
 }
 
-async function compositeAvfp(files, entry) {
-  const [offset, length, _mime, _method, basePath, x, y, w, h] = entry;
-  const [baseBmp, patchBuf] = await Promise.all([
-    getBaseBitmap(files, basePath),
-    fetchRange(pakUrl, offset, offset + length - 1),
-  ]);
-  const patchBmp = await createImageBitmap(new Blob([patchBuf], { type: 'image/avif' }));
+async function compositeAvfp(files, rel, entry) {
+  const cacheKey = new URL(rel, self.registration.scope).href;
   try {
-    const canvas = new OffscreenCanvas(baseBmp.width, baseBmp.height);
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(baseBmp, 0, 0);
-    ctx.clearRect(x, y, w, h);
-    ctx.drawImage(patchBmp, x, y, w, h);
-    const blob = await canvas.convertToBlob({ type: 'image/webp', quality: 0.96 });
-    return new Response(blob, {
-      status: 200,
-      headers: {
-        'Content-Type': blob.type || 'image/webp',
-        'Content-Length': String(blob.size),
-        'Cache-Control': 'public, max-age=31536000, immutable',
-      },
-    });
-  } finally {
-    if (typeof patchBmp.close === 'function') {
-      try { patchBmp.close(); } catch (_) {}
+    const cache = await caches.open(AVFP_CACHE_NAME);
+    const hit = await cache.match(cacheKey);
+    if (hit) {
+      return hit;
     }
+  } catch (_) {}
+
+  if (avfpPending.has(rel)) {
+    const res = await avfpPending.get(rel);
+    return res.clone();
   }
+
+  const work = (async () => {
+    const [offset, length, _mime, _method, basePath, x, y, w, h] = entry;
+    const [baseBmp, patchBuf] = await Promise.all([
+      getBaseBitmap(files, basePath),
+      fetchRange(pakUrl, offset, offset + length - 1),
+    ]);
+    const patchBmp = await createImageBitmap(new Blob([patchBuf], { type: 'image/avif' }));
+    try {
+      const canvas = new OffscreenCanvas(baseBmp.width, baseBmp.height);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(baseBmp, 0, 0);
+      ctx.clearRect(x, y, w, h);
+      ctx.drawImage(patchBmp, x, y, w, h);
+      const blob = await canvas.convertToBlob({ type: 'image/webp', quality: 0.88 });
+      const response = new Response(blob, {
+        status: 200,
+        headers: {
+          'Content-Type': blob.type || 'image/webp',
+          'Content-Length': String(blob.size),
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        },
+      });
+      try {
+        const cache = await caches.open(AVFP_CACHE_NAME);
+        await cache.put(cacheKey, response.clone());
+      } catch (_) {}
+      return response;
+    } finally {
+      if (typeof patchBmp.close === 'function') {
+        try { patchBmp.close(); } catch (_) {}
+      }
+    }
+  })().finally(() => {
+    avfpPending.delete(rel);
+  });
+
+  avfpPending.set(rel, work);
+  const res = await work;
+  return res.clone();
 }
 
 self.addEventListener('install', () => {
@@ -228,7 +258,19 @@ self.addEventListener('install', () => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      try {
+        const names = await caches.keys();
+        await Promise.all(
+          names
+            .filter((n) => n.startsWith('qc-avfp-') && n !== AVFP_CACHE_NAME)
+            .map((n) => caches.delete(n))
+        );
+      } catch (_) {}
+      await self.clients.claim();
+    })()
+  );
 });
 
 self.addEventListener('message', (event) => {
@@ -281,7 +323,7 @@ self.addEventListener('fetch', (event) => {
         if (req.method === 'HEAD') {
           return new Response(null, { status: 200, headers: { 'Content-Type': 'image/webp' } });
         }
-        return await compositeAvfp(files, entry);
+        return await compositeAvfp(files, rel, entry);
       }
       const [offset, length, mime] = entry;
       let body = null;

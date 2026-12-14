@@ -1519,6 +1519,91 @@
     );
   }
 
+  /* ---- Image Async Decode & Decoded-Bitmap Keepalive Pool ---- */
+
+  function initImageDecodeOptimizer() {
+    var KEEP_MAX = 24;
+    var keepPool = new Map();
+
+    function pinDecodedUrl(url) {
+      if (!url || typeof url !== 'string') {
+        return;
+      }
+      if (url.indexOf('characters/') === -1 && url.indexOf('scenes/') === -1) {
+        return;
+      }
+      if (keepPool.has(url)) {
+        var existing = keepPool.get(url);
+        keepPool.delete(url);
+        keepPool.set(url, existing);
+        return;
+      }
+      var pre = new Image();
+      pre.decoding = 'async';
+      pre.src = url;
+      if (typeof pre.decode === 'function') {
+        pre.decode().catch(function () {});
+      }
+      if (keepPool.size >= KEEP_MAX) {
+        var oldestKey = keepPool.keys().next().value;
+        keepPool.delete(oldestKey);
+      }
+      keepPool.set(url, pre);
+    }
+
+    function enhanceImg(img) {
+      if (!img || img.tagName !== 'IMG') {
+        return;
+      }
+      if (img.decoding !== 'async') {
+        img.decoding = 'async';
+      }
+      var src = img.getAttribute('src');
+      if (src) {
+        pinDecodedUrl(src);
+      }
+    }
+
+    function scanTree(rootNode) {
+      if (!rootNode || rootNode.nodeType !== 1) {
+        return;
+      }
+      if (rootNode.tagName === 'IMG') {
+        enhanceImg(rootNode);
+        return;
+      }
+      var imgs = rootNode.querySelectorAll ? rootNode.querySelectorAll('img') : [];
+      for (var i = 0; i < imgs.length; i++) {
+        enhanceImg(imgs[i]);
+      }
+    }
+
+    var target = document.getElementById('window') || document.body;
+    if (target) {
+      scanTree(target);
+      if (typeof MutationObserver === 'function') {
+        var obs = new MutationObserver(function (mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var m = mutations[i];
+            if (m.type === 'attributes' && m.attributeName === 'src') {
+              enhanceImg(m.target);
+            } else if (m.type === 'childList' && m.addedNodes) {
+              for (var j = 0; j < m.addedNodes.length; j++) {
+                scanTree(m.addedNodes[j]);
+              }
+            }
+          }
+        });
+        obs.observe(target, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['src']
+        });
+      }
+    }
+  }
+
   /* ---- Global Event Wiring ---- */
 
   function bindGlobalEvents() {
@@ -1568,6 +1653,7 @@
     buildHud();
     initViewportObserver();
     initTouchLongPress();
+    initImageDecodeOptimizer();
     bindGlobalEvents();
   }
 

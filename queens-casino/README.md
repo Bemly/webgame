@@ -2,7 +2,8 @@
 
 将 Steam PC 版《Queens Casino》移植为纯静态 Web 应用，无需后端服务器，可在桌面与移动端现代浏览器中直接运行，并支持与 Steam Windows 原版存档双向互通。
 
-> 仓库仅包含构建脚本、浏览器运行时 Shim、壳层 HUD 与静态服务代码；原始游戏解包文件（`raw/`）与构建产物（`dist/`）不入库。
+> 仓库仅包含构建脚本、浏览器运行时 Shim、壳层 HUD 与静态服务代码；原始游戏解包文件（`raw/`）与构建产物（`dist/`、`dist-pak/`）不入库。
+> 进阶开发与排错文档（渐进式披露）：[AGENTS.md](AGENTS.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/PITFALLS.md](docs/PITFALLS.md)
 
 ## 架构概览（为何无需 WASM）
 
