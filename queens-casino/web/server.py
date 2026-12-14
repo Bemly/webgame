@@ -13,6 +13,8 @@ import argparse
 import os
 import re
 import socket
+import ssl
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
@@ -245,7 +247,52 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=DEFAULT_ROOT,
         help=f"静态文件根目录（默认: {DEFAULT_ROOT}）",
     )
+    parser.add_argument(
+        "--https",
+        action="store_true",
+        help="启用 HTTPS（自动复用或生成本地自签名证书）",
+    )
+    parser.add_argument(
+        "--cert",
+        default=None,
+        help="TLS 证书路径（.crt/.pem）",
+    )
+    parser.add_argument(
+        "--key",
+        default=None,
+        help="TLS 私钥路径（.key）",
+    )
     return parser.parse_args(argv)
+
+
+def ensure_tls_cert(cert_arg: str | None, key_arg: str | None) -> tuple[str, str]:
+    if cert_arg and key_arg:
+        return os.path.abspath(cert_arg), os.path.abspath(key_arg)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        (os.path.join(here, ".certs", "server.crt"), os.path.join(here, ".certs", "server.key")),
+        (os.path.abspath(os.path.join(here, "..", "..", "softpal", "frontend", ".certs", "server.crt")),
+         os.path.abspath(os.path.join(here, "..", "..", "softpal", "frontend", ".certs", "server.key"))),
+    ]
+    for c, k in candidates:
+        if os.path.isfile(c) and os.path.isfile(k):
+            return c, k
+    cert_dir = os.path.join(here, ".certs")
+    os.makedirs(cert_dir, exist_ok=True)
+    cert_path = os.path.join(cert_dir, "server.crt")
+    key_path = os.path.join(cert_dir, "server.key")
+    sans = ["DNS:localhost", "IP:127.0.0.1"] + [f"IP:{ip}" for ip in lan_addresses()]
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key_path, "-out", cert_path, "-days", "365",
+            "-subj", "/CN=localhost",
+            "-addext", f"subjectAltName={','.join(sans)}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert_path, key_path
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -262,14 +309,23 @@ def main(argv: list[str] | None = None) -> None:
 
     handler_cls = make_handler(web_root)
     httpd = ReusableThreadingHTTPServer((args.host, args.port), handler_cls)
+    scheme = "http"
+    if args.https or (args.cert and args.key):
+        cert_path, key_path = ensure_tls_cert(args.cert, args.key)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert_path, key_path)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+        print(f"[queens-web] 证书:   {cert_path}", flush=True)
 
     print(f"[queens-web] 根目录: {web_root}", flush=True)
     if args.host in ("0.0.0.0", ""):
-        print(f"[queens-web] 本机:   http://localhost:{args.port}/", flush=True)
+        print(f"[queens-web] 本机:   {scheme}://localhost:{args.port}/", flush=True)
         for address in lan_addresses():
-            print(f"[queens-web] 局域网: http://{address}:{args.port}/", flush=True)
+            print(f"[queens-web] 局域网: {scheme}://{address}:{args.port}/", flush=True)
     else:
-        print(f"[queens-web] 访问:   http://{args.host}:{args.port}/", flush=True)
+        print(f"[queens-web] 访问:   {scheme}://{args.host}:{args.port}/", flush=True)
 
     try:
         httpd.serve_forever()

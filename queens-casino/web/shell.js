@@ -19,13 +19,31 @@
   var DESKTOP_MIN_H = 540;
   var LONG_PRESS_MS = 450;
   var LONG_PRESS_MAX_MOVE = 12;
+  var ROTATION_STORAGE_KEY = 'queens_web_rotation';
+
+  function initialRotation() {
+    try {
+      var saved = window.localStorage.getItem(ROTATION_STORAGE_KEY);
+      if (saved !== null) {
+        var val = Number(saved);
+        if (isFinite(val)) {
+          return ((val % 360) + 360) % 360;
+        }
+      }
+    } catch (_) {}
+    if (window.matchMedia && window.matchMedia('(orientation: portrait) and (max-width: 900px)').matches) {
+      return 90;
+    }
+    return 0;
+  }
 
   var state = {
     drawerOpen: false,
     activeTab: 'saves',
     pendingConfirm: null,
     needsReload: false,
-    reloadReason: ''
+    reloadReason: '',
+    rotation: initialRotation()
   };
 
   var refs = {};
@@ -82,6 +100,10 @@
       'M21 8V5a2 2 0 0 0-2-2h-3',
       'M3 16v3a2 2 0 0 0 2 2h3',
       'M16 21h3a2 2 0 0 0 2-2v-3'
+    ],
+    rotate: [
+      'M21 12a9 9 0 1 1-2.64-6.36',
+      'M21 3v6h-6'
     ],
     close: [
       'M18 6 6 18',
@@ -1090,6 +1112,20 @@
       dock.appendChild(fsDockBtn);
     }
 
+    var rotDockBtn = el('button', 'qc-web-pill qc-web-pill-icon-only');
+    rotDockBtn.type = 'button';
+    rotDockBtn.title = '旋转画面（竖屏横显）';
+    rotDockBtn.setAttribute('aria-label', '旋转画面（竖屏横显）');
+    rotDockBtn.setAttribute('data-qc-action', 'dock-rotate');
+    var rotIconWrap = el('span', 'qc-web-pill-icon');
+    rotIconWrap.appendChild(createSvgIcon(ICONS.rotate));
+    rotDockBtn.appendChild(rotIconWrap);
+    rotDockBtn.addEventListener('click', function () {
+      setRotation(state.rotation + 90, true);
+    });
+    refs.rotDockBtn = rotDockBtn;
+    dock.appendChild(rotDockBtn);
+
     var audioPill = el('button', 'qc-web-pill qc-web-pill-audio qc-web-hidden');
     audioPill.type = 'button';
     audioPill.id = 'qc-web-audio-btn';
@@ -1142,6 +1178,16 @@
       hdrFsBtn.addEventListener('click', toggleFullscreen);
       headerActions.appendChild(hdrFsBtn);
     }
+
+    var hdrRotBtn = el('button', 'qc-web-btn qc-web-btn-icon');
+    hdrRotBtn.type = 'button';
+    hdrRotBtn.title = '旋转画面（竖屏横显）';
+    hdrRotBtn.setAttribute('aria-label', '旋转画面（竖屏横显）');
+    hdrRotBtn.appendChild(createSvgIcon(ICONS.rotate));
+    hdrRotBtn.addEventListener('click', function () {
+      setRotation(state.rotation + 90, true);
+    });
+    headerActions.appendChild(hdrRotBtn);
 
     var closeBtn = el('button', 'qc-web-btn qc-web-btn-icon');
     closeBtn.type = 'button';
@@ -1197,7 +1243,21 @@
     startAudioStateProbe();
   }
 
-  /* ---- Responsive Viewport Scaling ---- */
+  /* ---- Responsive Viewport Scaling & Rotation ---- */
+
+  function setRotation(degrees, persist) {
+    state.rotation = ((degrees % 360) + 360) % 360;
+    if (persist) {
+      try {
+        window.localStorage.setItem(ROTATION_STORAGE_KEY, String(state.rotation));
+      } catch (_) {}
+    }
+    updateViewportScale();
+    if (persist) {
+      var hint = state.rotation === 0 ? '已恢复正常方向 (0°)' : '画面已旋转 ' + state.rotation + '°（竖屏横显）';
+      showToast('画面旋转', hint, 'success', 2000);
+    }
+  }
 
   function computeScale(vw, vh) {
     var baseW = Math.min(Math.max(vw, DESKTOP_MIN_W), 2048);
@@ -1209,9 +1269,13 @@
     var frame = document.querySelector('.game_frame');
     var vw = window.innerWidth;
     var vh = window.innerHeight;
-    var needsScale = vw < DESKTOP_MIN_W || vh < DESKTOP_MIN_H;
+    var rot = state.rotation || 0;
+    var swapped = rot % 180 !== 0;
+    var availW = swapped ? vh : vw;
+    var availH = swapped ? vw : vh;
+    var needsTransform = rot !== 0 || availW < DESKTOP_MIN_W || availH < DESKTOP_MIN_H;
 
-    if (!needsScale) {
+    if (!needsTransform) {
       document.documentElement.classList.remove('qc-web-scaled');
       if (document.body) {
         document.body.classList.remove('qc-web-scaled');
@@ -1221,6 +1285,8 @@
         frame.style.removeProperty('position');
         frame.style.removeProperty('left');
         frame.style.removeProperty('top');
+        frame.style.removeProperty('width');
+        frame.style.removeProperty('height');
         frame.style.removeProperty('margin');
         frame.style.removeProperty('transform-origin');
         frame.style.removeProperty('transform');
@@ -1236,14 +1302,30 @@
       return;
     }
 
-    var scale = computeScale(vw, vh);
+    var scale;
+    if (swapped) {
+      var aspect = availW / Math.max(1, availH);
+      var logicalH = 600;
+      var logicalW = Math.min(2048, Math.max(DESKTOP_MIN_W, Math.round(logicalH * aspect)));
+      frame.style.width = logicalW + 'px';
+      frame.style.height = logicalH + 'px';
+      scale = Math.min(availW / logicalW, availH / logicalH);
+    } else {
+      frame.style.removeProperty('width');
+      frame.style.removeProperty('height');
+      scale = computeScale(availW, availH);
+    }
+
     frame.classList.add('qc-web-scaled-frame');
     frame.style.position = 'fixed';
     frame.style.left = '50%';
     frame.style.top = '50%';
     frame.style.margin = '0';
     frame.style.transformOrigin = 'center center';
-    frame.style.transform = 'translate(-50%, -50%) scale(' + scale.toFixed(6) + ')';
+    frame.style.transform =
+      'translate(-50%, -50%)' +
+      (rot ? ' rotate(' + rot + 'deg)' : '') +
+      ' scale(' + scale.toFixed(6) + ')';
   }
 
   function initViewportObserver() {
