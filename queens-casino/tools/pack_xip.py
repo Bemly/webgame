@@ -102,8 +102,9 @@ let indexPromise = null;
 let indexMap = null;
 
 // Small LRU cache of decoded AVFP base ImageBitmaps (so 41 expressions share 1 decoded base)
-const BASE_LRU_MAX = 12;
+const BASE_LRU_MAX = 16;
 const baseBitmapCache = new Map();
+const baseBitmapPending = new Map();
 
 function readUint32LE(view, offset) {
   return view.getUint32(offset, true);
@@ -168,23 +169,29 @@ async function getBaseBitmap(files, basePath) {
     baseBitmapCache.set(basePath, bmp);
     return bmp;
   }
-  const entry = files[basePath];
-  if (!entry) {
-    throw new Error(`AVFP base missing: ${basePath}`);
+  if (baseBitmapPending.has(basePath)) {
+    return baseBitmapPending.get(basePath);
   }
-  const [offset, length, mime] = entry;
-  const buf = await fetchRange(pakUrl, offset, offset + length - 1);
-  const bmp = await createImageBitmap(new Blob([buf], { type: mime || 'image/avif' }));
-  if (baseBitmapCache.size >= BASE_LRU_MAX) {
-    const oldestKey = baseBitmapCache.keys().next().value;
-    const oldestBmp = baseBitmapCache.get(oldestKey);
-    baseBitmapCache.delete(oldestKey);
-    if (oldestBmp && typeof oldestBmp.close === 'function') {
-      try { oldestBmp.close(); } catch (_) {}
+  const p = (async () => {
+    const entry = files[basePath];
+    if (!entry) {
+      throw new Error(`AVFP base missing: ${basePath}`);
     }
-  }
-  baseBitmapCache.set(basePath, bmp);
-  return bmp;
+    const [offset, length, mime] = entry;
+    const buf = await fetchRange(pakUrl, offset, offset + length - 1);
+    const bmp = await createImageBitmap(new Blob([buf], { type: mime || 'image/avif' }));
+    if (baseBitmapCache.size >= BASE_LRU_MAX) {
+      const oldestKey = baseBitmapCache.keys().next().value;
+      // Do not call .close() here: concurrent compositeAvfp() calls may still hold a reference; let GC reclaim it.
+      baseBitmapCache.delete(oldestKey);
+    }
+    baseBitmapCache.set(basePath, bmp);
+    return bmp;
+  })().finally(() => {
+    baseBitmapPending.delete(basePath);
+  });
+  baseBitmapPending.set(basePath, p);
+  return p;
 }
 
 async function compositeAvfp(files, entry) {
