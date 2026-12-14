@@ -192,7 +192,15 @@ async function ensureBundle(manifest) {
   const dir = await cacheDir();
   const handle = await dir.getFileHandle(CACHE_FILE, { create: true });
   const cached = await readCacheState(dir);
-  const ordered = manifest.entries.slice().sort((a, b) => a.o - b.o);
+  // 按 (o, r, c) 去重：字体别名等共享同一压缩帧与落盘偏移，无需重复下载和解压。
+  const seenSpans = new Set();
+  const ordered = [];
+  for (const entry of manifest.entries.slice().sort((a, b) => a.o - b.o)) {
+    const spanKey = `${entry.o}:${entry.r}:${entry.c}`;
+    if (seenSpans.has(spanKey)) continue;
+    seenSpans.add(spanKey);
+    ordered.push(entry);
+  }
 
   let done = 0;
   if (cached && cached.version === manifest.version && cached.packed === manifest.packed) {
@@ -338,8 +346,36 @@ function installSaveStore() {
 }
 
 // ---- AVIF 静图：浏览器原生解码（异步），引擎下一帧重试同一次调用 ----
+// 使用有上限的 LRU 缓存（96 MB），防止长流程/CG 鉴赏无限占用内存导致移动端 OOM。
+const IMAGE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const imageReady = new Map();
 const imageInflight = new Set();
+let imageCacheBytes = 0;
+
+function imageCacheGet(key) {
+  const value = imageReady.get(key);
+  if (value === undefined) return undefined;
+  // 刷新 LRU 顺序
+  imageReady.delete(key);
+  imageReady.set(key, value);
+  return value;
+}
+
+function imageCachePut(key, packed) {
+  const prev = imageReady.get(key);
+  if (prev !== undefined) {
+    imageCacheBytes -= prev.byteLength;
+    imageReady.delete(key);
+  }
+  imageReady.set(key, packed);
+  imageCacheBytes += packed.byteLength;
+  while (imageCacheBytes > IMAGE_CACHE_MAX_BYTES && imageReady.size > 1) {
+    const oldestKey = imageReady.keys().next().value;
+    const oldestVal = imageReady.get(oldestKey);
+    imageReady.delete(oldestKey);
+    imageCacheBytes -= oldestVal.byteLength;
+  }
+}
 
 function imageKey(bytes) {
   let h1 = 0x811c9dc5;
@@ -375,6 +411,93 @@ async function decodeImage(key, bytes) {
     return packed;
   } catch (error) {
     console.error("AVIF 解码失败", error);
+    return new Uint8Array(0);
+  }
+}
+
+// ---- 音频解码桥：浏览器原生 OfflineAudioContext.decodeAudioData（支持 Ogg Opus / Vorbis / WAV / MP3）----
+const AUDIO_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const audioReady = new Map();
+const audioInflight = new Set();
+let audioCacheBytes = 0;
+
+function audioCacheGet(key) {
+  const value = audioReady.get(key);
+  if (value === undefined) return undefined;
+  audioReady.delete(key);
+  audioReady.set(key, value);
+  return value;
+}
+
+function audioCachePut(key, packed) {
+  const prev = audioReady.get(key);
+  if (prev !== undefined) {
+    audioCacheBytes -= prev.byteLength;
+    audioReady.delete(key);
+  }
+  audioReady.set(key, packed);
+  audioCacheBytes += packed.byteLength;
+  while (audioCacheBytes > AUDIO_CACHE_MAX_BYTES && audioReady.size > 1) {
+    const oldestKey = audioReady.keys().next().value;
+    const oldestVal = audioReady.get(oldestKey);
+    audioReady.delete(oldestKey);
+    audioCacheBytes -= oldestVal.byteLength;
+  }
+}
+
+/// 从 Ogg 头（OpusHead / Vorbis）读原始采样率，让 BGM.CSV 采样循环点 1:1 对齐。
+function detectAudioSampleRate(bytes) {
+  if (bytes.length >= 48 &&
+      bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    const segCount = bytes[26];
+    const off = 27 + segCount;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // OpusHead: "OpusHead"(8) + ver(1) + ch(1) + preskip(2) + input_sample_rate(4 LE)
+    if (off + 19 <= bytes.length &&
+        bytes[off] === 0x4f && bytes[off + 1] === 0x70 && bytes[off + 2] === 0x75 && bytes[off + 3] === 0x73 &&
+        bytes[off + 4] === 0x48 && bytes[off + 5] === 0x65 && bytes[off + 6] === 0x61 && bytes[off + 7] === 0x64) {
+      const rate = view.getUint32(off + 12, true);
+      if (rate >= 8000 && rate <= 96000) return rate;
+      return 48000;
+    }
+    // Vorbis: "\x01vorbis"(7) + ver(4) + ch(1) + sample_rate(4 LE)
+    if (off + 16 <= bytes.length &&
+        bytes[off] === 0x01 && bytes[off + 1] === 0x76 && bytes[off + 2] === 0x6f && bytes[off + 3] === 0x72 &&
+        bytes[off + 4] === 0x62 && bytes[off + 5] === 0x69 && bytes[off + 6] === 0x73) {
+      const rate = view.getUint32(off + 12, true);
+      if (rate >= 8000 && rate <= 96000) return rate;
+    }
+  }
+  return 44100;
+}
+
+async function decodeAudio(bytes) {
+  try {
+    const targetRate = detectAudioSampleRate(bytes);
+    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    let ctx;
+    try {
+      ctx = new OfflineCtx(1, 1, targetRate);
+    } catch {
+      ctx = new OfflineCtx(1, 1, 48000);
+    }
+    const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const buf = await ctx.decodeAudioData(copy);
+    const nFrames = buf.length;
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
+    const packed = new Uint8Array(8 + nFrames * 8);
+    const view = new DataView(packed.buffer);
+    view.setUint32(0, Math.round(buf.sampleRate), true);
+    view.setUint32(4, nFrames, true);
+    const floats = new Float32Array(packed.buffer, 8, nFrames * 2);
+    for (let i = 0; i < nFrames; i += 1) {
+      floats[i * 2] = ch0[i];
+      floats[i * 2 + 1] = ch1[i];
+    }
+    return packed;
+  } catch (error) {
+    console.error("浏览器音频解码失败", error);
     return new Uint8Array(0);
   }
 }
@@ -443,58 +566,127 @@ function mp4Meta(bytes) {
 }
 
 function installVfs() {
-  globalThis.senaFileExists = (path) => lookup(path) !== null;
+  // 悬浮窗「文本语言」切换：按 sena.textVer 把 TEXT.DAT / Text.dat.offsets
+  // 重定向到对应语言变体(data/TEXT.DAT.utf8<ver> / data/TEXT.DAT.offsets<ver>)。
+  // 关键:必须返回「重定向后的真实路径」——readRangeSync 内部按自己的
+  // lookup(path) 从 spk 定位,传入换过的 entry 对象是无效的。
+  const textVariant = () => localStorage.getItem("sena.textVer") || "";
+  const resolvePath = (path) => {
+    const ver = textVariant();
+    if (!ver) return path;
+    const p = String(path).toLowerCase();
+    if (p.endsWith("text.dat")) {
+      const alt = `data/TEXT.DAT.utf8${ver}`;
+      if (lookup(alt)) return alt;
+    } else if (p.endsWith("text.dat.offsets")) {
+      const alt = `data/TEXT.DAT.offsets${ver}`;
+      if (lookup(alt)) return alt;
+    }
+    return path;
+  };
+  globalThis.senaFileExists = (path) => lookup(resolvePath(path)) !== null;
   globalThis.senaFileSize = (path) => {
-    const entry = lookup(path);
+    const entry = lookup(resolvePath(path));
     return entry ? entry.n : -1;
   };
   globalThis.senaReadFile = (path) => {
-    const entry = lookup(path);
+    const rp = resolvePath(path);
+    const entry = lookup(rp);
     if (!entry) throw new Error(`Sena 文件不存在: ${path}`);
-    return readRangeSync(path, 0, entry.n);
+    return readRangeSync(rp, 0, entry.n);
   };
-  globalThis.senaReadRange = (path, offset, length) => readRangeSync(path, offset, length);
+  globalThis.senaReadRange = (path, offset, length) =>
+    readRangeSync(resolvePath(path), offset, length);
 
   globalThis.senaImageRequest = (bytes) => {
     const key = imageKey(bytes);
-    const ready = imageReady.get(key);
+    const ready = imageCacheGet(key);
     if (ready !== undefined) return ready;
     if (!imageInflight.has(key)) {
       imageInflight.add(key);
       decodeImage(key, bytes.slice()).then((packed) => {
         imageInflight.delete(key);
-        imageReady.set(key, packed);
+        imageCachePut(key, packed);
       });
     }
     return null; // 还没解完：引擎回卷重试
   };
 
+  globalThis.senaAudioRequest = (bytes) => {
+    const key = imageKey(bytes);
+    const ready = audioCacheGet(key);
+    if (ready !== undefined) return ready;
+    if (!audioInflight.has(key)) {
+      audioInflight.add(key);
+      decodeAudio(bytes.slice()).then((packed) => {
+        audioInflight.delete(key);
+        audioCachePut(key, packed);
+      });
+    }
+    return null; // 还没解完：AudioSystem::update() 下一帧轮询
+  };
+
   // 视频桥：H.264/HEVC-in-MP4 由 <video> 原生硬解；rVFC 抓帧经
   // senaVideoWriteView 直接写 wasm 共享槽（无逐帧 base64 往返）。
   const videoBridge = new Map();
+  const disposeVideoState = (st) => {
+    if (!st) return;
+    if (st.video) {
+      try {
+        st.video.pause();
+        st.video.removeAttribute("src");
+        st.video.load();
+        st.video.remove();
+      } catch {}
+      st.video = null;
+    }
+    if (st.blobUrl) {
+      try { URL.revokeObjectURL(st.blobUrl); } catch {}
+      st.blobUrl = null;
+    }
+    st.canvas = null;
+    st.ctx = null;
+  };
   globalThis.senaVideoPrepare = (name, bytes) => {
     const meta = mp4Meta(bytes);
     if (!meta) return null;
+    // 替换同名视频或清理已结束的旧视频，防止 DOM 与 Blob URL 泄漏。
+    if (videoBridge.has(name)) {
+      disposeVideoState(videoBridge.get(name));
+      videoBridge.delete(name);
+    }
+    if (videoBridge.size >= 4) {
+      for (const [oldName, oldSt] of videoBridge.entries()) {
+        if (oldSt.latestIdx === -2 || oldSt.video?.ended) {
+          disposeVideoState(oldSt);
+          videoBridge.delete(oldName);
+        }
+      }
+    }
     const parts = meta.split(" ").map(Number);
     const w = parts[0], h = parts[1], durMs = parts[2];
     const st = {
-      video: null, width: w, height: h, fps: 1000 / Math.max(durMs, 1),
+      video: null, blobUrl: null, width: w, height: h, fps: 1000 / Math.max(durMs, 1),
       latestIdx: -1, latestPts: -1, started: false,
     };
     const blob = new Blob([bytes], { type: "video/mp4" });
+    const blobUrl = URL.createObjectURL(blob);
     const v = document.createElement("video");
-    v.src = URL.createObjectURL(blob);
+    v.src = blobUrl;
     v.muted = false;
     v.playsInline = true;
     v.preload = "auto";
     v.style.cssText = "position:fixed;left:-10px;top:-10px;width:2px;height:2px;opacity:0;pointer-events:none";
     document.body.appendChild(v);
     st.video = v;
+    st.blobUrl = blobUrl;
     v.addEventListener("loadedmetadata", () => {
       if (st.started) return;
       st.started = true;
       if (globalThis.__sena && globalThis.__sena.senaVideoWriteView) {
-        st.writeView = globalThis.__sena.senaVideoWriteView(name, w * h * 4);
+        // View is re-acquired per frame inside onFrame; caching it here would
+        // go stale the first time wasm memory grows.
+        st.writeViewCapable = true;
       }
       v.play().catch((err) => console.error("[trace-video] play failed:", err));
       const onFrame = () => {
@@ -508,13 +700,22 @@ function installVfs() {
         }
         st.ctx.drawImage(v, 0, 0, st.width, st.height);
         const data = st.ctx.getImageData(0, 0, st.width, st.height).data;
-        if (st.writeView) {
-          st.writeView.set(data);
-          if (globalThis.__sena && globalThis.__sena.senaVideoFrameCommit) {
-            globalThis.__sena.senaVideoFrameCommit(name, idx, pts);
+        // The write view points into wasm linear memory. Growing the memory
+        // detaches any previously captured view, so it must be re-acquired
+        // every frame instead of being cached from loadedmetadata (the slot
+        // address itself is stable across growth; only the JS view goes stale).
+        // This keeps the zero-copy path: one small boundary call per frame
+        // instead of a full-frame copy across the wasm-bindgen boundary.
+        if (globalThis.__sena && globalThis.__sena.senaVideoWriteView) {
+          const view = globalThis.__sena.senaVideoWriteView(name, st.width * st.height * 4);
+          if (view) {
+            view.set(data);
+            if (globalThis.__sena && globalThis.__sena.senaVideoFrameCommit) {
+              globalThis.__sena.senaVideoFrameCommit(name, idx, pts);
+            }
+            st.latestIdx = idx;
+            st.latestPts = pts;
           }
-          st.latestIdx = idx;
-          st.latestPts = pts;
         }
         if (!v.paused && !v.ended) v.requestVideoFrameCallback(onFrame);
       };
@@ -870,6 +1071,33 @@ function initHud() {
     downloadSave("当前进度", data);
     setNote("已导出为文件。");
   });
+
+  // 文本语言按钮:只有资源包带变体时才显示;当前版本高亮。
+  const tvBlock = document.getElementById("textver-block");
+  if (tvBlock) {
+    // 主版在包里就是 data/TEXT.DAT(utf8 内容经 pack 替换),不带 .utf8 后缀。
+    const variants = [
+      ["", "data/TEXT.DAT"],
+      [".gemini", "data/TEXT.DAT.utf8.gemini"],
+      [".orig", "data/TEXT.DAT.utf8.orig"],
+    ].filter(([, probe]) => lookup(probe) !== null);
+    if (variants.length > 1) {
+      tvBlock.hidden = false;
+      const current = localStorage.getItem("sena.textVer") || "";
+      const labels = { "": "Sakura 翻译", ".gemini": "Gemini 翻译", ".orig": "日文原文" };
+      tvBlock.querySelectorAll("button[data-tv]").forEach((btn) => {
+        const tv = btn.dataset.tv;
+        if (!variants.some(([v]) => v === tv)) btn.hidden = true;
+        if (tv === current) btn.classList.add("active");
+        btn.addEventListener("click", () => {
+          if (tv === (localStorage.getItem("sena.textVer") || "")) return;
+          localStorage.setItem("sena.textVer", tv);
+          setNote(labels[tv] ? `切换到${labels[tv]}…` : "切换中…");
+          window.location.reload();
+        });
+      });
+    }
+  }
 
   const fileInput = document.getElementById("save-file");
   document.getElementById("save-import")?.addEventListener("click", () => fileInput?.click());

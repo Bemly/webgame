@@ -1,0 +1,753 @@
+diff --git a/crates/pal-vm/Cargo.toml b/crates/pal-vm/Cargo.toml
+index 1cde330..a6eca9d 100644
+--- a/crates/pal-vm/Cargo.toml
++++ b/crates/pal-vm/Cargo.toml
+@@ -97,8 +97,7 @@ android_logger = "0.15"
+ ndk-context = "0.1"
+ 
+ [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+-kira = { workspace = true, features = ["ogg", "vorbis", "wav", "pcm"] }
+-symphonia = { version = "=0.5.5", default-features = false, features = ["ogg", "vorbis"] }
++kira = { workspace = true }
+ console_error_panic_hook = "0.1"
+ js-sys = "0.3"
+ wasm-bindgen = "0.2"
+diff --git a/crates/pal-vm/src/audio.rs b/crates/pal-vm/src/audio.rs
+index 7c9f567..074951c 100644
+--- a/crates/pal-vm/src/audio.rs
++++ b/crates/pal-vm/src/audio.rs
+@@ -1,4 +1,5 @@
+ use std::collections::BTreeMap;
++#[cfg(not(target_arch = "wasm32"))]
+ use std::io::Cursor;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU32, Ordering};
+@@ -17,7 +18,10 @@ use pal_asset::{LoadedAsset, ResourceManager};
+ use wmv_decoder::AsfWmaDecoder;
+ 
+ mod movie;
++#[cfg(not(target_arch = "wasm32"))]
+ mod decode;
++#[cfg(target_arch = "wasm32")]
++mod host_decode;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub mod stream;
+ mod native_sound;
+@@ -229,6 +233,11 @@ impl AudioSystem {
+         let slot = self.slot_mut(handle)?;
+         ensure_loaded(slot, handle)?;
+         if range.enabled == 0 || slot.source_group != PalSoundGroup::GROUP3 { return Ok(()); }
++        #[cfg(target_arch = "wasm32")]
++        if matches!(slot.data, Some(LoadedSound::Pending(_))) {
++            slot.pending_load_range = Some(range);
++            return Ok(());
++        }
+         let format = slot.source_format.ok_or_else(|| anyhow::anyhow!("PCM source format is unavailable"))?;
+         format.frame_at_byte(range.initial_start_bytes as i32)?;
+         slot.initial_start_bytes = range.initial_start_bytes as i32;
+@@ -271,9 +280,74 @@ impl AudioSystem {
+         slot.pan = 0;
+         slot.frequency = 0;
+         slot.volume_ratio = 0.0;
++        #[cfg(target_arch = "wasm32")]
++        {
++            slot.pending_play = None;
++            slot.pending_load_range = None;
++        }
+         Ok(AudioHandle::new(group, slot_index))
+     }
+ 
++    /// Load a game audio asset (or `.MIX` playlist) into `group`.
++    /// On native targets this decodes synchronously; on wasm32 it queries the
++    /// browser `AudioContext.decodeAudioData` bridge and, if decoding is still
++    /// in flight, returns a valid `AudioHandle` backed by `LoadedSound::Pending`
++    /// that completes automatically in `AudioSystem::update()`.
++    pub fn load_game_audio_into(
++        &mut self,
++        name: impl Into<String>,
++        bytes: &[u8],
++        open_member: &mut dyn FnMut(&str) -> anyhow::Result<Vec<u8>>,
++        group: PalSoundGroup,
++        gain: f32,
++        attach_source_format: bool,
++    ) -> anyhow::Result<AudioHandle> {
++        let name = name.into();
++        match decode_game_audio(bytes, open_member) {
++            Ok(data) => {
++                let source_format = if attach_source_format {
++                    match source_pcm_format(bytes, &data) {
++                        Ok(format) => format,
++                        Err(error) => {
++                            log::warn!("[trace-audio] source PCM metadata unavailable for {:?}: {error}", name);
++                            None
++                        }
++                    }
++                } else {
++                    None
++                };
++                let handle = if gain > 1.0 && group == PalSoundGroup::GROUP4 {
++                    self.load_static_data_ex(name, data, group, gain)?
++                } else {
++                    self.load_static_data(name, data, group)?
++                };
++                if let Some(format) = source_format {
++                    let _ = self.set_source_format(handle, format);
++                }
++                Ok(handle)
++            }
++            #[cfg(target_arch = "wasm32")]
++            Err(err) if host_decode::is_audio_pending(&err) => {
++                let (clips, raw_source) = collect_audio_clips(bytes, open_member);
++                anyhow::ensure!(!clips.is_empty(), "pending audio had no clips");
++                let handle = self.load_sound_data(
++                    name,
++                    LoadedSound::Pending(PendingAudio {
++                        clips,
++                        gain: if gain > 1.0 && group == PalSoundGroup::GROUP4 { gain } else { 0.0 },
++                        raw_source: if attach_source_format { raw_source } else { None },
++                    }),
++                    group,
++                )?;
++                if gain > 1.0 && group == PalSoundGroup::GROUP4 {
++                    self.slot_mut(handle)?.volume_ratio = gain;
++                }
++                Ok(handle)
++            }
++            Err(err) => Err(err),
++        }
++    }
++
+     /// PalSoundLoadEx (newer DLL 0x100B3060) amplifies and clips signed
+     /// 16-bit PCM at load time, independently of subsequent channel gain.
+     pub fn load_static_data_ex(
+@@ -368,6 +442,17 @@ impl AudioSystem {
+             let slot = self.slot(handle)?;
+             let data = slot.data.clone().ok_or_else(||
+                 anyhow::anyhow!("audio handle {:?} has no loaded sound data", handle))?;
++            #[cfg(target_arch = "wasm32")]
++            if matches!(data, LoadedSound::Pending(_)) {
++                let now = self.pal_time_ms;
++                let slot = self.slot_mut(handle)?;
++                slot.pending_play = Some((loop_mode, fade_ms));
++                slot.loop_mode = loop_mode;
++                slot.fade_start_ms = now;
++                slot.fade_duration_ms = fade_ms;
++                slot.worker_command = 5;
++                return Ok(());
++            }
+             let mut start = None;
+             let mut end = None;
+             if slot.source_group == PalSoundGroup::GROUP3 {
+@@ -417,6 +502,8 @@ impl AudioSystem {
+                 playback.clock_ms = Some(self.fade_clock_ms.clone());
+                 manager.play(playback)?
+             }
++            #[cfg(target_arch = "wasm32")]
++            LoadedSound::Pending(_) => unreachable!("pending handled before playback"),
+             #[cfg(not(target_arch = "wasm32"))]
+             LoadedSound::Stream(asset) => {
+                 let mut data = asset.sound()?.volume(decibels).panning(pan).playback_rate(rate);
+@@ -439,7 +526,11 @@ impl AudioSystem {
+ 
+     pub fn stop(&mut self, handle: AudioHandle) -> anyhow::Result<()> {
+         let slot = self.slot_mut(handle)?;
+-        let started = slot.handle.is_some();
++        #[cfg(target_arch = "wasm32")]
++        let was_pending_play = slot.pending_play.take().is_some();
++        #[cfg(not(target_arch = "wasm32"))]
++        let was_pending_play = false;
++        let started = slot.handle.is_some() || was_pending_play;
+         if let Some(sound) = slot.handle.as_mut() {
+             sound.stop(immediate_audio_tween());
+         }
+@@ -781,6 +872,10 @@ impl AudioSystem {
+         if slot.data.is_none() {
+             return Ok(PalSoundStatus::Free);
+         }
++        #[cfg(target_arch = "wasm32")]
++        if slot.pending_play.is_some() {
++            return Ok(PalSoundStatus::Playing);
++        }
+         if let Some(sound) = slot.handle.as_ref() {
+             return Ok(match sound.state() {
+                 PlaybackState::Playing => PalSoundStatus::Playing,
+@@ -809,7 +904,13 @@ impl AudioSystem {
+                 slots
+                     .iter()
+                     .filter(|slot| {
+-                        slot.handle
++                        let pending = {
++                            #[cfg(target_arch = "wasm32")]
++                            { slot.pending_play.is_some() }
++                            #[cfg(not(target_arch = "wasm32"))]
++                            { false }
++                        };
++                        pending || slot.handle
+                             .as_ref()
+                             .is_some_and(|sound| sound.state().is_advancing())
+                     })
+@@ -820,6 +921,10 @@ impl AudioSystem {
+ 
+     pub fn is_playing(&self, handle: AudioHandle) -> anyhow::Result<bool> {
+         let slot = self.slot(handle)?;
++        #[cfg(target_arch = "wasm32")]
++        if slot.pending_play.is_some() {
++            return Ok(true);
++        }
+         Ok(match slot.handle.as_ref() {
+             Some(sound) if slot.source_group == PalSoundGroup::GROUP3 => sound.state() != PlaybackState::Stopped,
+             Some(sound) => sound.state().is_advancing(),
+@@ -842,6 +947,8 @@ impl AudioSystem {
+     }
+ 
+     pub fn update(&mut self) {
++        #[cfg(target_arch = "wasm32")]
++        self.poll_pending_decodes();
+         for slots in self.groups.values_mut() {
+             for slot in slots {
+                 if let Some(sound) = &mut slot.handle { sound.report_errors(); }
+@@ -861,6 +968,94 @@ impl AudioSystem {
+         }
+     }
+ 
++    #[cfg(target_arch = "wasm32")]
++    fn poll_pending_decodes(&mut self) {
++        let mut pending_handles = Vec::new();
++        for (&group, slots) in &self.groups {
++            for (index, slot) in slots.iter().enumerate() {
++                if matches!(slot.data, Some(LoadedSound::Pending(_))) {
++                    pending_handles.push(AudioHandle::new(group, index));
++                }
++            }
++        }
++        for handle in pending_handles {
++            let pending = match self.slot(handle).ok().and_then(|s| s.data.as_ref()) {
++                Some(LoadedSound::Pending(p)) => p.clone(),
++                _ => continue,
++            };
++            let mut decoded = Vec::with_capacity(pending.clips.len());
++            let mut still_pending = false;
++            let mut hard_error = None;
++            for clip in &pending.clips {
++                match decode_static_sound(clip) {
++                    Ok(sound) => decoded.push(sound),
++                    Err(err) if host_decode::is_audio_pending(&err) => {
++                        still_pending = true;
++                    }
++                    Err(err) => {
++                        hard_error = Some(err);
++                    }
++                }
++            }
++            if still_pending {
++                continue;
++            }
++            if decoded.is_empty() {
++                if let Some(err) = hard_error {
++                    log::warn!("[trace-audio] async browser decode failed for {handle:?}: {err}");
++                }
++                if let Ok(slot) = self.slot_mut(handle) {
++                    slot.data = None;
++                    slot.pending_play = None;
++                }
++                continue;
++            }
++            let mut data = match mix_static_sounds(&decoded) {
++                Ok(data) => data,
++                Err(err) => {
++                    log::warn!("[trace-audio] async mix failed for {handle:?}: {err}");
++                    if let Ok(slot) = self.slot_mut(handle) {
++                        slot.data = None;
++                        slot.pending_play = None;
++                    }
++                    continue;
++                }
++            };
++            if pending.gain > 0.0 && pending.gain != 1.0 {
++                for frame in Arc::make_mut(&mut data.frames) {
++                    frame.left = amplify_pcm16(frame.left, pending.gain);
++                    frame.right = amplify_pcm16(frame.right, pending.gain);
++                }
++            }
++            let fmt = pending
++                .raw_source
++                .as_deref()
++                .and_then(|raw| source_pcm_format(raw, &data).ok().flatten());
++            let (load_range_req, play_req) = if let Ok(slot) = self.slot_mut(handle) {
++                slot.data = Some(LoadedSound::Static(data));
++                if let Some(format) = fmt {
++                    slot.source_format = Some(format);
++                    if slot.source_group == PalSoundGroup::GROUP3 && !slot.loop_bytes_explicit {
++                        slot.loop_end_bytes = format.decoded_bytes as i32;
++                    }
++                }
++                (slot.pending_load_range.take(), slot.pending_play.take())
++            } else {
++                (None, None)
++            };
++            if let Some(range) = load_range_req {
++                if let Err(err) = self.set_load_range(handle, range) {
++                    log::warn!("[trace-audio] deferred load range failed for {handle:?}: {err}");
++                }
++            }
++            if let Some((loop_mode, fade_ms)) = play_req {
++                if let Err(err) = self.play_native(handle, loop_mode, fade_ms) {
++                    log::warn!("[trace-audio] deferred play failed for {handle:?}: {err}");
++                }
++            }
++        }
++    }
++
+     fn find_free_slot(&self, group: PalSoundGroup) -> anyhow::Result<usize> {
+         self.groups
+             .get(&group)
+@@ -977,22 +1172,50 @@ fn decode_asset_sound(bytes: &[u8], _group: PalSoundGroup)
+     Ok((LoadedSound::Static(data), format))
+ }
+ 
++#[cfg(target_arch = "wasm32")]
++#[derive(Clone)]
++struct PendingAudio {
++    clips: Vec<Vec<u8>>,
++    gain: f32,
++    raw_source: Option<Vec<u8>>,
++}
++
+ #[derive(Clone)]
+ enum LoadedSound {
+     Static(StaticSoundData),
++    #[cfg(target_arch = "wasm32")]
++    Pending(PendingAudio),
+     #[cfg(not(target_arch = "wasm32"))]
+     Stream(stream::StreamAsset),
+ }
+ impl LoadedSound {
+     fn sample_rate(&self) -> u32 {
+-        match self { Self::Static(data) => data.sample_rate, #[cfg(not(target_arch = "wasm32"))] Self::Stream(data) => data.sample_rate }
++        match self {
++            Self::Static(data) => data.sample_rate,
++            #[cfg(target_arch = "wasm32")]
++            Self::Pending(_) => 44_100,
++            #[cfg(not(target_arch = "wasm32"))]
++            Self::Stream(data) => data.sample_rate,
++        }
+     }
+     fn num_frames(&self) -> usize {
+-        match self { Self::Static(data) => data.frames.len(), #[cfg(not(target_arch = "wasm32"))] Self::Stream(data) => data.frame_count }
++        match self {
++            Self::Static(data) => data.frames.len(),
++            #[cfg(target_arch = "wasm32")]
++            Self::Pending(_) => 0,
++            #[cfg(not(target_arch = "wasm32"))]
++            Self::Stream(data) => data.frame_count,
++        }
+     }
+     #[cfg(test)]
+     fn static_data(&self) -> &StaticSoundData {
+-        match self { Self::Static(data) => data, #[cfg(not(target_arch = "wasm32"))] Self::Stream(_) => panic!("expected static PCM") }
++        match self {
++            Self::Static(data) => data,
++            #[cfg(target_arch = "wasm32")]
++            Self::Pending(_) => panic!("expected static PCM"),
++            #[cfg(not(target_arch = "wasm32"))]
++            Self::Stream(_) => panic!("expected static PCM"),
++        }
+     }
+ }
+ 
+@@ -1001,6 +1224,10 @@ struct AudioSlot {
+     name: Option<String>,
+     data: Option<LoadedSound>,
+     handle: Option<NativeSoundHandle>,
++    #[cfg(target_arch = "wasm32")]
++    pending_play: Option<(i32, i32)>,
++    #[cfg(target_arch = "wasm32")]
++    pending_load_range: Option<crate::abi::PalSoundLoadRange32>,
+     loop_mode: i32,
+     volume: PalVolume,
+     initial_start_bytes: i32,
+@@ -1143,7 +1370,42 @@ pub fn decode_static_sound(bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
+     if is_asf_container(bytes) {
+         return decode_wma_sound(bytes);
+     }
+-    decode::decode_static(bytes)
++    #[cfg(target_arch = "wasm32")]
++    {
++        host_decode::decode_via_host(bytes)
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        decode::decode_static(bytes)
++    }
++}
++
++#[cfg(target_arch = "wasm32")]
++fn collect_audio_clips(
++    bytes: &[u8],
++    open_member: &mut dyn FnMut(&str) -> anyhow::Result<Vec<u8>>,
++) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
++    if let Some(names) = parse_mix_playlist(bytes) {
++        let mut out = Vec::new();
++        for name in names {
++            if let Ok(member) = open_member(&name) {
++                if let Some(sub) = parse_mix_playlist(&member) {
++                    for s in sub {
++                        if let Ok(b) = open_member(&s) {
++                            let _ = host_decode::decode_via_host(&b);
++                            out.push(b);
++                        }
++                    }
++                } else {
++                    let _ = host_decode::decode_via_host(&member);
++                    out.push(member);
++                }
++            }
++        }
++        (out, None)
++    } else {
++        (vec![bytes.to_vec()], Some(bytes.to_vec()))
++    }
+ }
+ 
+ /// Retain source format when a decoded clip still corresponds to one input
+@@ -1173,6 +1435,10 @@ fn decode_game_audio_depth(
+                 match open_member(&name) {
+                     Ok(member) => match decode_game_audio_depth(&member, open_member, depth - 1) {
+                         Ok(sound) => sounds.push(sound),
++                        #[cfg(target_arch = "wasm32")]
++                        Err(err) if host_decode::is_audio_pending(&err) => {
++                            return Err(err);
++                        }
+                         Err(err) => {
+                             log::warn!("[trace-audio] mix member {name:?} decode failed: {err}");
+                         }
+diff --git a/crates/pal-vm/src/audio/host_decode.rs b/crates/pal-vm/src/audio/host_decode.rs
+new file mode 100644
+index 0000000..78ab3e6
+--- /dev/null
++++ b/crates/pal-vm/src/audio/host_decode.rs
+@@ -0,0 +1,81 @@
++//! Browser-native audio decoding via `OfflineAudioContext.decodeAudioData`.
++//!
++//! Mirrors `image.rs`'s `senaImageRequest` / `ImagePending` pattern:
++//! - Returns `Err(AudioPending)` while the browser Promise is in flight.
++//! - Returns `Ok(StaticSoundData)` once the JS host cache holds packed stereo f32 PCM.
++//!   Binary layout returned by JS `senaAudioRequest(bytes)`:
++//!   `[sample_rate: u32 LE][num_frames: u32 LE][L0, R0, L1, R1, ...: f32 LE]`.
++
++use std::fmt;
++use std::sync::Arc;
++
++use kira::sound::static_sound::{StaticSoundData, StaticSoundSettings};
++use kira::Frame;
++use wasm_bindgen::prelude::*;
++
++#[derive(Debug)]
++pub(crate) struct AudioPending;
++
++impl fmt::Display for AudioPending {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str("audio decode pending in browser host")
++    }
++}
++
++impl std::error::Error for AudioPending {}
++
++pub(crate) fn is_audio_pending(err: &anyhow::Error) -> bool {
++    err.downcast_ref::<AudioPending>().is_some()
++}
++
++#[wasm_bindgen]
++extern "C" {
++    #[wasm_bindgen(js_name = senaAudioRequest)]
++    fn js_sena_audio_request(bytes: &[u8]) -> JsValue;
++}
++
++pub(crate) fn decode_via_host(bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
++    let val = js_sena_audio_request(bytes);
++    if val.is_null() || val.is_undefined() {
++        return Err(anyhow::Error::new(AudioPending));
++    }
++    let arr = js_sys::Uint8Array::new(&val);
++    let len = arr.length() as usize;
++    if len == 0 {
++        anyhow::bail!("browser AudioContext.decodeAudioData failed");
++    }
++    anyhow::ensure!(len >= 8, "truncated host audio buffer: {len} bytes");
++    let mut buf = vec![0u8; len];
++    arr.copy_to(&mut buf);
++
++    let sample_rate = u32::from_le_bytes(buf[0..4].try_into().unwrap());
++    let num_frames = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
++    anyhow::ensure!(sample_rate > 0, "host audio returned zero sample_rate");
++    anyhow::ensure!(num_frames > 0, "host audio returned zero frames");
++    let expected = 8usize
++        .checked_add(
++            num_frames
++                .checked_mul(8)
++                .ok_or_else(|| anyhow::anyhow!("host audio frame count overflow"))?,
++        )
++        .ok_or_else(|| anyhow::anyhow!("host audio byte length overflow"))?;
++    anyhow::ensure!(
++        buf.len() == expected,
++        "host audio size mismatch: got {}, expected {}",
++        buf.len(),
++        expected
++    );
++
++    let mut frames = Vec::with_capacity(num_frames);
++    for chunk in buf[8..].chunks_exact(8) {
++        let left = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
++        let right = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
++        frames.push(Frame::new(left, right));
++    }
++    Ok(StaticSoundData {
++        sample_rate,
++        frames: Arc::from(frames),
++        settings: StaticSoundSettings::new(),
++        slice: None,
++    })
++}
+diff --git a/crates/pal-vm/src/audio/source_format.rs b/crates/pal-vm/src/audio/source_format.rs
+index 1b8cb28..a52ea40 100644
+--- a/crates/pal-vm/src/audio/source_format.rs
++++ b/crates/pal-vm/src/audio/source_format.rs
+@@ -1,6 +1,8 @@
+ //! Source PCM metadata retained independently of the mixer's stereo frames.
+ use super::{StaticSoundData, is_asf_container};
++#[cfg(not(target_arch = "wasm32"))]
+ use std::io::Cursor;
++#[cfg(not(target_arch = "wasm32"))]
+ use symphonia::core::io::MediaSourceStream;
+ #[cfg(not(target_arch = "wasm32"))]
+ use wmv_decoder::AsfWmaDecoder;
+@@ -66,46 +68,96 @@ pub(super) fn describe_decoded_source(
+     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+         return wave_format(bytes);
+     }
+-    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+-    let probed = symphonia::default::get_probe().format(
+-        &Default::default(),
+-        stream,
+-        &Default::default(),
+-        &Default::default(),
+-    )?;
+-    let parameters = &probed
+-        .format
+-        .default_track()
+-        .ok_or_else(|| anyhow::anyhow!("audio source has no default track"))?
+-        .codec_params;
+-    let channels = parameters
+-        .channels
+-        .ok_or_else(|| anyhow::anyhow!("audio channel metadata unavailable"))?
+-        .count();
+-    let kind = if bytes.starts_with(b"OggS") {
+-        PcmSourceKind::Ogg
++    #[cfg(target_arch = "wasm32")]
++    {
++        return wasm_describe_source(bytes, sample_rate, frame_count);
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
++        let probed = symphonia::default::get_probe().format(
++            &Default::default(),
++            stream,
++            &Default::default(),
++            &Default::default(),
++        )?;
++        let parameters = &probed
++            .format
++            .default_track()
++            .ok_or_else(|| anyhow::anyhow!("audio source has no default track"))?
++            .codec_params;
++        let channels = parameters
++            .channels
++            .ok_or_else(|| anyhow::anyhow!("audio channel metadata unavailable"))?
++            .count();
++        let kind = if bytes.starts_with(b"OggS") {
++            PcmSourceKind::Ogg
++        } else {
++            PcmSourceKind::Other
++        };
++        let bits = if kind == PcmSourceKind::Ogg {
++            16
++        } else {
++            parameters.bits_per_sample.unwrap_or(16)
++        };
++        let mut format = decoded_format(kind, sample_rate, frame_count, u16::try_from(channels)?, u16::try_from(bits)?)?;
++        if kind == PcmSourceKind::Ogg {
++            format.seek_bytes_per_frame = 4;
++            if let Some(frames) = parameters.n_frames {
++                format.decoded_bytes = u32::try_from(
++                    frames
++                        .checked_mul(u64::from(format.block_align))
++                        .ok_or_else(|| anyhow::anyhow!("decoded PCM byte size overflow"))?,
++                )?;
++            }
++        }
++        Ok(format)
++    }
++}
++
++#[cfg(target_arch = "wasm32")]
++fn wasm_describe_source(
++    bytes: &[u8],
++    sample_rate: u32,
++    frame_count: usize,
++) -> anyhow::Result<PcmSourceFormat> {
++    let is_ogg = bytes.starts_with(b"OggS");
++    let channels: u16 = if is_ogg {
++        ogg_header_channels(bytes).unwrap_or(2)
+     } else {
+-        PcmSourceKind::Other
++        2
+     };
+-    let bits = if kind == PcmSourceKind::Ogg {
+-        16
++    let kind = if is_ogg {
++        PcmSourceKind::Ogg
+     } else {
+-        parameters.bits_per_sample.unwrap_or(16)
++        PcmSourceKind::Other
+     };
+-    let mut format = decoded_format(kind, sample_rate, frame_count, u16::try_from(channels)?, u16::try_from(bits)?)?;
+-    if kind == PcmSourceKind::Ogg {
++    let mut format = decoded_format(kind, sample_rate, frame_count, channels, 16)?;
++    if is_ogg {
+         format.seek_bytes_per_frame = 4;
+-        if let Some(frames) = parameters.n_frames {
+-            format.decoded_bytes = u32::try_from(
+-                frames
+-                    .checked_mul(u64::from(format.block_align))
+-                    .ok_or_else(|| anyhow::anyhow!("decoded PCM byte size overflow"))?,
+-            )?;
+-        }
+     }
+     Ok(format)
+ }
+ 
++#[cfg(target_arch = "wasm32")]
++fn ogg_header_channels(bytes: &[u8]) -> Option<u16> {
++    if bytes.len() < 28 || !bytes.starts_with(b"OggS") {
++        return None;
++    }
++    let seg_count = bytes[26] as usize;
++    let payload_off = 27usize.checked_add(seg_count)?;
++    let payload = bytes.get(payload_off..)?;
++    if payload.starts_with(b"OpusHead") && payload.len() >= 19 {
++        let ch = u16::from(payload[9]);
++        return (ch > 0).then_some(ch);
++    }
++    if payload.starts_with(b"\x01vorbis") && payload.len() >= 16 {
++        let ch = u16::from(payload[11]);
++        return (ch > 0).then_some(ch);
++    }
++    None
++}
++
+ fn decoded_format(
+     kind: PcmSourceKind,
+     sample_rate: u32,
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index 83fecaa..8fef333 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -14699,40 +14699,20 @@ impl ScriptRuntime {
+         #[cfg(not(target_os = "vita"))]
+         let streaming: Option<anyhow::Result<AudioHandle>> = None;
+         let loaded = if let Some(loaded) = streaming { loaded } else {
+-            // MIX playlists and non-Ogg sources retain their existing decoder.
+-            let decoded = decode_game_audio(&asset.bytes, &mut |member| {
+-                let opened = open_resource_variant(resource_manager, member, AUDIO_EXTENSIONS)?;
+-                Ok(opened.bytes)
+-            });
+-            let data = match decoded {
+-                Ok(data) => data,
+-                Err(err) => {
+-                    log::warn!(
+-                        "[trace-audio] decode category={category} slot={slot} asset={:?} failed: {err}",
+-                        asset.name
+-                    );
+-                    return false;
+-                }
+-            };
+-            let source_format = match crate::audio::source_pcm_format(&asset.bytes, &data) {
+-                Ok(format) => format,
+-                Err(error) => {
+-                    log::warn!("[trace-audio] source PCM metadata unavailable for {:?}: {error}", asset.name);
+-                    None
+-                }
+-            };
+             let gain = if category == 5 && (0..16).contains(&slot) && group == PalSoundGroup::GROUP4 {
+                 self.registered_se_controls[slot as usize].load_gain()
+             } else { 0.0 };
+-            let loaded = if gain > 1.0 {
+-                audio.load_static_data_ex(asset.name.clone(), data, group, gain)
+-            } else {
+-                audio.load_static_data(asset.name.clone(), data, group)
+-            };
+-            loaded.map(|handle| {
+-                if let Some(format) = source_format { let _ = audio.set_source_format(handle, format); }
+-                handle
+-            })
++            audio.load_game_audio_into(
++                asset.name.clone(),
++                &asset.bytes,
++                &mut |member| {
++                    let opened = open_resource_variant(resource_manager, member, AUDIO_EXTENSIONS)?;
++                    Ok(opened.bytes)
++                },
++                group,
++                gain,
++                true,
++            )
+         };
+         let handle = match loaded {
+             Ok(handle) => handle,
+diff --git a/crates/pal-vm/src/runtime/buttons.rs b/crates/pal-vm/src/runtime/buttons.rs
+index f7c2812..899b909 100644
+--- a/crates/pal-vm/src/runtime/buttons.rs
++++ b/crates/pal-vm/src/runtime/buttons.rs
+@@ -153,10 +153,14 @@ impl ScriptRuntime {
+                 let Some(name) = self.resolve_resource_string(id, assets, nls) else { continue; };
+                 let result = (|| -> anyhow::Result<AudioHandle> {
+                     let asset = open_resource_variant(resources, &name, AUDIO_EXTENSIONS)?;
+-                    let data = decode_game_audio(&asset.bytes, &mut |member| {
+-                        Ok(open_resource_variant(resources, member, AUDIO_EXTENSIONS)?.bytes)
+-                    })?;
+-                    audio.load_static_data(asset.name, data, PalSoundGroup::GROUP5)
++                    audio.load_game_audio_into(
++                        asset.name,
++                        &asset.bytes,
++                        &mut |member| Ok(open_resource_variant(resources, member, AUDIO_EXTENSIONS)?.bytes),
++                        PalSoundGroup::GROUP5,
++                        0.0,
++                        false,
++                    )
+                 })();
+                 match result {
+                     Ok(handle) => handles[lane] = Some(handle),
+diff --git a/crates/pal-vm/src/runtime/history_icons.rs b/crates/pal-vm/src/runtime/history_icons.rs
+index 1711536..c14e69e 100644
+--- a/crates/pal-vm/src/runtime/history_icons.rs
++++ b/crates/pal-vm/src/runtime/history_icons.rs
+@@ -228,10 +228,14 @@ impl ScriptRuntime {
+         let name = self.resolve_resource_string(id, assets, nls)?;
+         let result = (|| -> anyhow::Result<AudioHandle> {
+             let asset = open_resource_variant(resources, &name, AUDIO_EXTENSIONS)?;
+-            let data = decode_game_audio(&asset.bytes, &mut |member| {
+-                Ok(open_resource_variant(resources, member, AUDIO_EXTENSIONS)?.bytes)
+-            })?;
+-            audio.load_static_data(asset.name, data, PalSoundGroup::GROUP5)
++            audio.load_game_audio_into(
++                asset.name,
++                &asset.bytes,
++                &mut |member| Ok(open_resource_variant(resources, member, AUDIO_EXTENSIONS)?.bytes),
++                PalSoundGroup::GROUP5,
++                0.0,
++                false,
++            )
+         })();
+         match result {
+             Ok(handle) => Some(handle),

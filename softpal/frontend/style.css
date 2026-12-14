@@ -335,3 +335,10 @@ html, body {
   word-break: break-word;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
+
+/* 悬浮窗「文本语言」:当前选中版本高亮 */
+#textver-row button.active {
+  outline: 2px solid var(--accent, #7fc7ff);
+  outline-offset: -2px;
+  opacity: 1;
+}

@@ -1,0 +1,53 @@
+diff --git a/crates/pal-vm/src/font.rs b/crates/pal-vm/src/font.rs
+index 9223568..424e779 100644
+--- a/crates/pal-vm/src/font.rs
++++ b/crates/pal-vm/src/font.rs
+@@ -403,7 +403,7 @@ impl PalFontSystem {
+ 
+     pub fn rasterize(&self, text: &str) -> (u32, u32, Vec<u8>) {
+         self.try_rasterize(text).unwrap_or_else(|error| {
+-            log::warn!("PAL text rasterization rejected invalid dimensions: {error}");
++            log::warn!("PAL text rasterization rejected invalid dimensions: {error} text={text:?}");
+             (1, 1, vec![0; 4])
+         })
+     }
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index 607a9ac..3460e83 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -16026,6 +16026,13 @@ impl ScriptRuntime {
+             if !sprite.visible {
+                 continue;
+             }
++            // Native PalButtonCheck treats fully transparent buttons as inert:
++            // scripts park unused ADV controls at alpha 0 (the blank cell in
++            // their sheet) while keeping them registered, and clicking the
++            // empty slot must not fire the hidden action.
++            if sprite.color.alpha() == 0 {
++                continue;
++            }
+             let hit = if let Some(rect) = entry.hit_rect {
+                 mouse_x >= rect[0] && mouse_x < rect[2]
+                     && mouse_y >= rect[1] && mouse_y < rect[3]
+diff --git a/crates/pal-vm/src/wasm_entry.rs b/crates/pal-vm/src/wasm_entry.rs
+index 528c1a7..b4467cd 100644
+--- a/crates/pal-vm/src/wasm_entry.rs
++++ b/crates/pal-vm/src/wasm_entry.rs
+@@ -351,7 +351,16 @@ fn attach_input_handlers(player: &Rc<RefCell<WasmPlayer>>) -> Result<(), JsValue
+         let focus_target = canvas.clone();
+         let closure = Closure::wrap(Box::new(move |event: MouseEvent| {
+             event.prevent_default();
+-            let Ok(mut player) = player.try_borrow_mut() else { return };
++            web_sys::console::log_1(&format!(
++                "[trace-input] DOM {event_name} button={} client=({},{})",
++                event.button(),
++                event.client_x(),
++                event.client_y()
++            ).into());
++            let Ok(mut player) = player.try_borrow_mut() else {
++                web_sys::console::warn_1(&"[trace-input] DOM event DROPPED: player borrow held".into());
++                return
++            };
+             let (x, y) = player.pointer_position(&event);
+             player
+                 .engine

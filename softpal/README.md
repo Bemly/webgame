@@ -10,10 +10,12 @@
 ```
 softpal/
 ├── upstream/softpal-rs/        git submodule → github.com/xmoezzz/softpal-rs @ 5ea58b0（原样，不改）
-├── patches/softpal-rs/         对本仓库 submodule 的补丁，按序号 apply
-├── frontend/                   浏览器端：页面、引擎胶水、静态预览服务器
-├── tools/                      资源打包与 pac 工具
-├── scripts/                    apply / export / build
+├── patches/softpal-rs/         对本仓库 submodule 的补丁（0001–0020），按序号 apply
+├── frontend/                   1 号游戏浏览器端：页面、引擎胶水、静态预览服务器、pkg/（wasm）
+├── frontend2/                  2 号游戏浏览器端（核心脚本与 pkg/ 软链共享 frontend/，static/ 独立）
+├── vendor/cpal/                打过 WebAudio 预排游标补丁的 cpal 副本
+├── tools/                      资源打包、pac 转换与自动化验证工具
+├── scripts/                    apply / build / gen-cert
 └── docs/                       构建说明与架构
 ```
 
@@ -114,7 +116,8 @@ pac 按条目名补齐（之前 avify 过的 70 张同样受益）。
 
 - Rust + `wasm32-unknown-unknown` target
 - `wasm-bindgen` 0.2.130（版本必须与 `Cargo.lock` 里的 `wasm-bindgen` 一致）
-- `brotli` 命令行（打包资源，默认压缩器 `-q 11`）
+- `binaryen`（`wasm-opt`，可选但强烈推荐，release 构建自动执行 `-Os` 压缩与剥离）
+- `brotli` 命令行（打包资源默认 `-q 11`，同时预压 `pal_vm_bg.wasm.br`）
 - `zstd` 命令行（`--codec=zstd` 时用，`-19 --zstd=wlog=23`）
 - Python 3.10+、`fonttools`（切字体子集）
 

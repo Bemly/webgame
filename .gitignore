@@ -5,6 +5,7 @@ __pycache__/
 # softpal 构建产物（submodule 内部的 target/ 父仓库无感知，这里只管能看到的路径）
 /softpal/frontend/pkg/
 /softpal/frontend/static/
+/softpal/frontend2/static/
 
 # softpal 资源（运行时由本地生成）
 /softpal/**/*.pac
@@ -17,6 +18,7 @@ __pycache__/
 
 # 本地 HTTPS 证书（含私钥，按机器生成）
 /softpal/frontend/.certs/
+/softpal/frontend2/.certs
 
 # 探针 / 音频诊断产物（本地复现用，不入库）
 /softpal/audio-check/

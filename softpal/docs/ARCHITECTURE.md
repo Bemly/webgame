@@ -4,18 +4,19 @@ SoftPAL（pal-vm）引擎编译成 WebAssembly，游戏资源打成纯静态分�
 
 ## 现在只有哪几个 wasm
 
-只有 **一个**：`frontend/pkg/pal_vm_bg.wasm`（14.0 MB，引擎本体）。它内部用 Rust 完成了脚本 VM、
-PAL 资源/封包解析、字体栅格化（`ab_glyph`）、TGA/PGD 解码、音频混音。
+只有 **一个**：`frontend/pkg/pal_vm_bg.wasm`（**1.93 MiB** 裸体 / **638 KiB** brotli 预压缩，引擎本体）。它内部用 Rust 完成了脚本 VM、
+PAL 资源/封包解析、字体栅格化（`ab_glyph`）、TGA/PGD 解码、音频混音调度（`kira` + 补丁版 `cpal` WebAudio）以及 WebGL2 渲染提交。
 
-没有第二个 wasm，也没有 ffmpeg.wasm / harfbuzz / FreeType.wasm / Skia。其余全部是浏览器原生能力：
+没有第二个 wasm，也没有 ffmpeg.wasm / harfbuzz / FreeType.wasm / Skia，且 `wasm32` 已裁掉 `desktop`（`wgpu`/`winit`/`softbuffer`）、8.6 MB 内嵌 `default.ttf`、`symphonia` 与旧 WMV/MPEG2 解码器。其余全部是浏览器原生能力：
 
 | 能力 | 由谁做 |
 |---|---|
-| AVIF / PNG / JPEG / BMP 静态图 | 浏览器原生 `createImageBitmap` → `getImageData` 拿 RGBA |
-| 视频（H.264 / HEVC-in-MP4） | 原生 `<video>` 硬解，`requestVideoFrameCallback` 抓帧 |
-| 画面呈现 | Rust 算好 RGBA，`CanvasRenderingContext2d.putImageData` 上屏 |
-| 资源解压 | 原生 `DecompressionStream('zstd')` |
-| 缓存存储 | OPFS（解压后的游戏文件）+ localStorage（存档） |
+| AVIF / PNG / JPEG / BMP 静态图 | 浏览器原生 `createImageBitmap` → `getImageData` 拿 RGBA（LRU 缓存上限 96 MB） |
+| Ogg Opus / Vorbis / WAV / MP3 音频 | 浏览器原生 `OfflineAudioContext.decodeAudioData`（按头自动对齐原采样率，LRU 缓存上限 64 MB） |
+| 视频（H.264 / HEVC-in-MP4） | 原生 `<video>` 硬解，`requestVideoFrameCallback` 零拷贝写 wasm 槽 |
+| 画面呈现 | WebGL2 GPU 渲染（`wasm_render_gl`） |
+| 资源解压 | 原生 `DecompressionStream('brotli')`（默认，亦兼容 `'zstd'`） |
+| 缓存存储 | OPFS（解压后的游戏文件）+ localStorage / IndexedDB（多槽位存档） |
 
 ## 运行（本地预览）
 
@@ -27,25 +28,20 @@ python3 frontend/server.py 8123
 
 打开 <https://localhost:8123/>。
 
-**前置条件**：浏览器要支持 `DecompressionStream('zstd')`。当前 Zen/Firefox 需在
-`about:config` 打开 `dom.compression_streams.zstd.enabled`（默认关闭）。没有这个特性时页面会
-在第一次解压就报错，不会静默降级。
+**前置条件**：浏览器要支持 `DecompressionStream('brotli')`（Firefox / Zen 原生支持；Chrome / Edge 暂不支持）。没有这个特性时页面会在启动检查阶段直接报错，不会静默降级。
 
 ## 资源包格式（SPK1）
 
-`frontend/static/game.json`（清单）+ `frontend/static/game.spk`（数据），前端用 Range 按条目取。
+`frontend/static/game.json`（清单）+ `frontend/static/game.spk`（数据），前端用 Range 按条目取（共享同一 `(o, r, c)` 的字体别名只下载解压一次）。
 
 ```
-game.spk = 逐条目 zstd 帧首尾相接
-entry = { p: 路径, n: 原始大小, o: 压缩帧偏移, r: 解压后偏移, c: 压缩长度, m: 0=原始/1=zstd }
+game.spk = 逐条目 brotli（或 zstd）压缩帧首尾相接
+entry = { p: 路径, n: 原始大小, o: 压缩帧偏移, r: 解压后偏移, c: 压缩长度, m: 0=原始/1=zstd/2=brotli }
 ```
 
-- 压缩参数统一 `zstd -19 --zstd=wlog=23`。
-  **wlog 必须 ≤ 23（8 MiB 窗口）**：Gecko 的解码器对窗口有上限，wlog=24 会直接抛
-  `Frame requires too much memory for decoding`。实测把窗口从 27 压到 23 只损失约 0.05% 压缩率，
-  而 `-22` 相对 `-19` 只有 0.016% 收益，所以用 `-19` 更划算。
-- 压缩率低于 2% 的条目（ogg、mp4）按原始字节存（`m=0`），不白耗 CPU。
-- 内容相同的条目（字体别名）共用同一段数据，`o`/`r` 相同。
+- 默认压缩参数 `brotli -q 11`；若使用 `--codec=zstd` 则必须 `zstd -19 --zstd=wlog=23`（Gecko 对 zstd 窗口限 ≤ 8 MiB）。
+- 压缩率低于 2% 的条目（mp4 等）按原始字节存（`m=0`），不白耗 CPU。
+- 内容相同的条目（字体别名、空壳追加包）共用同一段数据，`o`/`r` 相同。
 
 ## 加载流程
 
@@ -61,12 +57,10 @@ entry = { p: 路径, n: 原始大小, o: 压缩帧偏移, r: 解压后偏移, c:
 ## 体积
 
 ```
-游戏原始   227.30 MB
-打包后     176.96 MB   （省 22.15%）
-wasm        14.0 MB   （未压缩；静态托管建议开 brotli）
+1 号游戏：原始 157.82 MiB → game.spk 126.36 MiB（省 19.93%）
+2 号游戏：原始 180.27 MiB → game.spk 124.43 MiB（省 30.98%）
+wasm：    1.93 MiB（未压缩） / 638 KiB（brotli -q 11，server.py 自动返回 Content-Encoding: br）
 ```
-
-解压后落盘 227.30 MB（OPFS）。
 
 ## 构建
 

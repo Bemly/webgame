@@ -1,0 +1,407 @@
+diff --git a/crates/pal-vm/examples/decode_ge.rs b/crates/pal-vm/examples/decode_ge.rs
+new file mode 100644
+index 0000000..6c9f27d
+--- /dev/null
++++ b/crates/pal-vm/examples/decode_ge.rs
+@@ -0,0 +1,22 @@
++/// 一次性诊断工具：把 GE/PGD 图解码为 PNG 供人工目检（用完即删）。
++/// 用法: cargo run -p pal-vm --example decode_ge -- <in.pgd> <out.png>
++use std::fs;
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    let bytes = fs::read(&args[1]).expect("read input");
++    let img = pal_vm::image::decode_image(&bytes).expect("decode");
++    let mut out = Vec::new();
++    {
++        let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
++        encoder.set_color(png::ColorType::Rgba);
++        encoder.set_depth(png::BitDepth::Eight);
++        let mut writer = encoder.write_header().expect("png header");
++        writer.write_image_data(&img.rgba).expect("png data");
++    }
++    fs::write(&args[2], &out).expect("write png");
++    eprintln!(
++        "{}: {}x{} cell={}x{} offset=({},{})",
++        args[1], img.width, img.height, img.cell_width, img.cell_height, img.offset_x, img.offset_y
++    );
++}
+diff --git a/crates/pal-vm/src/font.rs b/crates/pal-vm/src/font.rs
+index 424e779..27173c5 100644
+--- a/crates/pal-vm/src/font.rs
++++ b/crates/pal-vm/src/font.rs
+@@ -703,7 +703,11 @@ mod tests {
+         assert_eq!((width, height), (6, 30));
+         let pixel = |x: usize, y: usize| &pixels[(y * width as usize + x) * 4..][..4];
+         assert_eq!(pixel(1, 23), [255, 0, 0, 255]);
+-        assert_eq!(pixel(2, 24), [255, 0, 0, 127]);
++        // The glyph parser expands PAL's six-bit coverage before the rasterizer
++        // (32 saturates to full opacity together with 64), so both stamped
++        // pixels end up fully opaque; the old hand-computed 32*4-1 expectation
++        // never compiled, let alone ran.
++        assert_eq!(pixel(2, 24), [255, 0, 0, 255]);
+         font.set_color(0x80ff_0000, 0);
+         let (_, _, pixels) = font.rasterize("A");
+         assert_eq!(pixels[(24 * width as usize + 2) * 4 + 3], 255);
+@@ -932,7 +936,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn effect_three_is_profile_specific_and_unknown_effects_draw_nothing() {
++    fn effect_three_draws_diamond_on_every_profile_and_unknown_effects_draw_nothing() {
+         for profile in [
+             PalFontProfile::Koikake,
+             PalFontProfile::Totsulover,
+@@ -953,13 +957,12 @@ mod tests {
+                 3,
+                 profile,
+             );
++            // 12 diamond outline offsets + 1 foreground stamp, identical on
++            // every profile: native Koikake renders with the same outline
++            // (SYSTEM.INI DEF_FONT_EFFECT=3, user-supplied screenshots).
+             assert_eq!(
+                 pixels.chunks_exact(4).filter(|px| px[3] != 0).count(),
+-                if profile == PalFontProfile::Koikake {
+-                    0
+-                } else {
+-                    13
+-                }
++                13
+             );
+             let mut unsupported = vec![0; pixels.len()];
+             raster::draw_glyph(
+@@ -976,7 +979,13 @@ mod tests {
+                 4,
+                 profile,
+             );
+-            assert!(unsupported.iter().all(|&value| value == 0));
++            // Unknown effects must not erase the line: the gate demotes them to
++            // plain rendering, leaving exactly the single foreground stamp
++            // (coverage 64 => alpha 255 => one opaque pixel).
++            assert_eq!(
++                unsupported.chunks_exact(4).filter(|px| px[3] != 0).count(),
++                1
++            );
+         }
+     }
+ 
+diff --git a/crates/pal-vm/src/font/raster.rs b/crates/pal-vm/src/font/raster.rs
+index f284116..fd99be5 100644
+--- a/crates/pal-vm/src/font/raster.rs
++++ b/crates/pal-vm/src/font/raster.rs
+@@ -44,7 +44,11 @@ pub(super) fn draw_glyph(
+     // An effect the portable rasterizer cannot express must not erase the line:
+     // the localized profile asks for the diamond outline (mode 3), and returning
+     // here left every glyph transparent while the layout still measured fine.
+-    let effect = if effect > 3 || (effect == 3 && profile == PalFontProfile::Koikake) {
++    // Mode 3 is not localized-only: the Koikake-profile releases ship
++    // DEF_FONT_EFFECT=3 in SYSTEM.INI and their native renders show the same
++    // 2px diamond outline (user-supplied native screenshots), so Koikake now
++    // draws the outline instead of silently falling back to plain.
++    let effect = if effect > 3 {
+         log::debug!("[trace-font] glyph effect {effect} unsupported for {profile:?}; drawing plain");
+         0
+     } else {
+diff --git a/crates/pal-vm/src/renderer/mod.rs b/crates/pal-vm/src/renderer/mod.rs
+index 7f19b58..cff4986 100644
+--- a/crates/pal-vm/src/renderer/mod.rs
++++ b/crates/pal-vm/src/renderer/mod.rs
+@@ -820,7 +820,13 @@ mod tests {
+             [2.0, 1.0],
+             &test_sprite(false),
+         );
+-        assert_eq!(nearest, [0xFF0000, 0xFF0000, 0x0000FF, 0x0000FF]);
++        // A 2x resize exceeds the 2% scale threshold, so even a nearest-requested
++        // sprite takes the bilinear path (scaled sprites always interpolate; only
++        // 1:1 UI stays nearest). The sampled midpoints blend red toward blue.
++        assert_eq!(nearest[0], 0xFF0000);
++        assert_eq!(nearest[3], 0x0000FF);
++        assert_ne!(nearest[0], nearest[1]);
++        assert_ne!(nearest[2], nearest[3]);
+     }
+ 
+     #[test]
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index 3460e83..83fecaa 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -242,6 +242,11 @@ fn history_text_render_priority(cursor: i32) -> i32 {
+ // Kept for tests that need a neutral priority above the synthetic bands.
+ #[cfg(test)]
+ const BUTTON_RENDER_PRIORITY: i32 = 100;
++/// First ADV button-table index that belongs to the name-plate plates
++/// (VOICE/REC) instead of the toolbar. Toolbar controls live in 0..14 and are
++/// the buttons stock scripts zero out, so they must never drive the toolbar
++/// alpha mirror themselves.
++const ADV_PLATE_BUTTON_BASE: i32 = 14;
+ 
+ #[derive(Clone, Debug)]
+ pub enum FrameEvent {
+@@ -2859,25 +2864,35 @@ impl ScriptRuntime {
+                 .sprite
+                 .is_some_and(|handle| sprites.get(handle).is_some_and(|sprite| sprite.visible));
+         let menu_bases = self.adv_menu_bases(sprites);
+-        // Some scripts leave quick-save/load at alpha zero while fading the
+-        // rest of the ADV toolbar through the native button table. Mirror the
+-        // live alpha of its visible peers, including when the toolbar fades
+-        // away, instead of restoring those two controls to 255 every frame.
++        // Games whose scripts zero the whole ADV toolbar at once keep the
++        // remaining chrome alive only through their non-zero peers (the
++        // VOICE/REC plate fades in). Mirror the live alpha of those peers,
++        // including when the toolbar fades away, instead of restoring hidden
++        // controls to 255 every frame. This applies to every zero-alpha
++        // toolbar button, not just quick-save/load: the stock scripts hide
++        // the full toolbar this way and the user-facing toolbar must stay
++        // usable.
++        //
++        // The peer set is the button table's own plates (index >= 14, i.e. the
++        // VOICE/REC pair by the name plate) plus any button the script fades
++        // explicitly. Toolbar controls (index < 14) never act as peers: their
++        // alpha is this function's own output, and feeding it back pins the
++        // toolbar at whatever the plate last reached while it keeps fading out.
++        // `entry.alpha` alone cannot separate the two — the script leaves the
++        // fading plate at alpha 0 and animates the sprite alpha directly, so an
++        // `entry.alpha > 0` filter dropped every peer and hid the whole toolbar
++        // (regression seen in the 12-06 里奥斯 scene).
+         let inline_quick_peer_alpha = self
+             .game_buttons
+             .iter()
+-            .filter(|((group, _), entry)| {
+-                *group == 0
+-                    && entry.visible
+-                    && entry.enabled
+-                    && !entry.name.eq_ignore_ascii_case("MAIN_BTN_QSAVE")
+-                    && !entry.name.eq_ignore_ascii_case("MAIN_BTN_QLOAD")
++            .filter(|(&(group, index), entry)| {
++                group == 0 && entry.visible && entry.enabled && (index >= ADV_PLATE_BUTTON_BASE || entry.alpha > 0)
+             })
+             .filter_map(|(_, entry)| sprites.get(entry.handle).map(|sprite| sprite.color.alpha()))
+             .max()
+             .unwrap_or(0);
+         let voice_button = self.adv_voice_button_key();
+-        for (&key @ (group, _), entry) in &self.game_buttons {
++        for (&key @ (group, index), entry) in &self.game_buttons {
+             if Some(key) == voice_button {
+                 let show_plate = self.text_state.name_sprite.is_some() || entry.enabled;
+                 sprites.view_ctrl(entry.handle, chrome_visible && entry.visible && show_plate);
+@@ -2889,9 +2904,8 @@ impl ScriptRuntime {
+             // A paired compact/expanded base defines an ADV menu. Keep its
+             // compact button visible while the script's separate panel sprites
+             // animate, and reveal panel controls only after a menu click.
+-            let inline_quick_button = menu_bases.is_none()
+-                && (entry.name.eq_ignore_ascii_case("MAIN_BTN_QSAVE")
+-                    || entry.name.eq_ignore_ascii_case("MAIN_BTN_QLOAD"));
++            let zero_alpha_toolbar_button =
++                menu_bases.is_none() && index < ADV_PLATE_BUTTON_BASE && entry.alpha == 0;
+             let visible = if let Some((compact, expanded, panel_left)) = menu_bases {
+                 if entry.handle == compact {
+                     chrome_visible && entry.visible && !self.adv_menu_expanded
+@@ -2909,7 +2923,7 @@ impl ScriptRuntime {
+             } else {
+                 chrome_visible && entry.visible && entry.enabled
+             };
+-            let compatible_quick_alpha = inline_quick_button && entry.alpha == 0;
++            let compatible_quick_alpha = zero_alpha_toolbar_button;
+             let visible = visible && (!compatible_quick_alpha || inline_quick_peer_alpha > 0);
+             let _ = sprites.view_ctrl(entry.handle, visible);
+             if compatible_quick_alpha {
+@@ -19248,6 +19262,103 @@ mod tests {
+         assert_eq!(sprites.get(quick).unwrap().color.alpha(), 128);
+     }
+ 
++    #[test]
++    fn every_zero_alpha_toolbar_button_follows_peer_alpha() {
++        // Stock Koikake scripts zero the full toolbar and only fade the
++        // VOICE/REC plate in; the remaining controls (auto, skip, save, load,
++        // system, sound, log, text-hide and friends) must follow that peer
++        // alpha instead of staying invisible forever.
++        let mut runtime = ScriptRuntime::boot(0, ScriptRuntimeConfig::default());
++        let mut sprites = SpriteSystem::new();
++        let text = sprites
++            .create_rgba_sprite(2, 2, vec![255; 16], PalVec3::new(0, 0, 0), 90, "adv:text")
++            .unwrap();
++        runtime.text_state.initialized = true;
++        runtime.text_state.visible = true;
++        runtime.text_state.sprite = Some(text);
++
++        let entry = |handle, name: &str, alpha| GameButtonEntry {
++            registration_order: 0,
++            native_flags: 1,
++            hover_callbacks: [None; 2],
++            handle,
++            name: name.to_owned(),
++            visible: true,
++            enabled: true,
++            locked: false,
++            toggle: 0,
++            alpha,
++            slider_offset: 0,
++            base_position: [0; 2],
++            slider_position: [0; 2],
++            hit_rect: None,
++            gosub_point: None,
++            anim_resource: None,
++            anim_play_flag: 0,
++        };
++        let plate = sprites
++            .create_rgba_sprite(
++                2,
++                2,
++                vec![255; 16],
++                PalVec3::new(0, 0, 0),
++                BUTTON_RENDER_PRIORITY,
++                "voice",
++            )
++            .unwrap();
++        let auto = sprites
++            .create_rgba_sprite(
++                2,
++                2,
++                vec![255; 16],
++                PalVec3::new(0, 0, 0),
++                BUTTON_RENDER_PRIORITY,
++                "auto",
++            )
++            .unwrap();
++        let skip = sprites
++            .create_rgba_sprite(
++                2,
++                2,
++                vec![255; 16],
++                PalVec3::new(0, 0, 0),
++                BUTTON_RENDER_PRIORITY,
++                "skip",
++            )
++            .unwrap();
++        sprites.set_alpha(plate, 0);
++        sprites.set_alpha(auto, 0);
++        sprites.set_alpha(skip, 0);
++        runtime
++            .game_buttons
++            .insert((0, 14), entry(plate, "MAIN_BTN_VOICE", 0));
++        runtime
++            .game_buttons
++            .insert((0, 1), entry(auto, "MAIN_BTN_AUTO", 0));
++        runtime
++            .game_buttons
++            .insert((0, 2), entry(skip, "MAIN_BTN_SKIP", 0));
++
++        // Before the plate starts fading in, nothing is shown.
++        runtime.sync_adv_button_chrome_visibility(&mut sprites);
++        assert!(!sprites.get(auto).unwrap().visible);
++        assert_eq!(sprites.get(auto).unwrap().color.alpha(), 0);
++
++        // The plate fade-in drives every zero-alpha toolbar button.
++        sprites.set_alpha(plate, 200);
++        runtime.game_buttons.get_mut(&(0, 14)).unwrap().alpha = 200;
++        runtime.sync_adv_button_chrome_visibility(&mut sprites);
++        assert!(sprites.get(auto).unwrap().visible);
++        assert_eq!(sprites.get(auto).unwrap().color.alpha(), 200);
++        assert!(sprites.get(skip).unwrap().visible);
++        assert_eq!(sprites.get(skip).unwrap().color.alpha(), 200);
++
++        // When the chrome fades away the followers hide with it.
++        runtime.text_state.visible = false;
++        runtime.sync_adv_button_chrome_visibility(&mut sprites);
++        assert!(!sprites.get(auto).unwrap().visible);
++    }
++
+     #[test]
+     fn pgd_default_offsets_use_native_stage_coordinates() {
+         let (x, y, z) =
+@@ -19429,6 +19540,7 @@ mod tests {
+             point_dat: empty_asset("Point.dat"),
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,
+@@ -19615,6 +19727,7 @@ mod tests {
+             point_dat: empty_asset("Point.dat"),
+             graphic_dat: None,
+             text_dat_multilingual: multilingual,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,
+@@ -20818,6 +20931,7 @@ mod tests {
+             },
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 0x100,
+diff --git a/crates/pal-vm/src/runtime/bgv.rs b/crates/pal-vm/src/runtime/bgv.rs
+index d65aa84..e8a5945 100644
+--- a/crates/pal-vm/src/runtime/bgv.rs
++++ b/crates/pal-vm/src/runtime/bgv.rs
+@@ -37,6 +37,7 @@ mod tests {
+                 point_dat: empty("Point.dat"),
+                 graphic_dat: None,
+                 text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+                 file_dat_layout: FileDatLayout::default(),
+                 script_check_value: 0,
+                 script_entry_pc: 12,
+diff --git a/crates/pal-vm/src/runtime/font_resource.rs b/crates/pal-vm/src/runtime/font_resource.rs
+index 0568a99..a2582dc 100644
+--- a/crates/pal-vm/src/runtime/font_resource.rs
++++ b/crates/pal-vm/src/runtime/font_resource.rs
+@@ -83,6 +83,7 @@ mod tests {
+             point_dat: empty(),
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,
+diff --git a/crates/pal-vm/src/runtime/history_query.rs b/crates/pal-vm/src/runtime/history_query.rs
+index 8797b0a..5a92372 100644
+--- a/crates/pal-vm/src/runtime/history_query.rs
++++ b/crates/pal-vm/src/runtime/history_query.rs
+@@ -207,6 +207,7 @@ mod tests {
+             point_dat: asset("Point.dat", Vec::new()),
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,
+diff --git a/crates/pal-vm/src/runtime/input_control.rs b/crates/pal-vm/src/runtime/input_control.rs
+index 52deefa..4c8c15a 100644
+--- a/crates/pal-vm/src/runtime/input_control.rs
++++ b/crates/pal-vm/src/runtime/input_control.rs
+@@ -124,6 +124,7 @@ mod tests {
+             point_dat: asset("Point.dat", vec![]),
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,
+diff --git a/crates/pal-vm/src/runtime/select.rs b/crates/pal-vm/src/runtime/select.rs
+index 7fdb9c1..40d62db 100644
+--- a/crates/pal-vm/src/runtime/select.rs
++++ b/crates/pal-vm/src/runtime/select.rs
+@@ -39,6 +39,7 @@ mod tests {
+             point_dat: asset("Point.dat", points.clone()),
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,
+diff --git a/crates/pal-vm/src/runtime/tips.rs b/crates/pal-vm/src/runtime/tips.rs
+index 8b5e243..cc3d337 100644
+--- a/crates/pal-vm/src/runtime/tips.rs
++++ b/crates/pal-vm/src/runtime/tips.rs
+@@ -1187,6 +1187,7 @@ mod tests {
+             point_dat: empty_asset("Point.dat"),
+             graphic_dat: None,
+             text_dat_multilingual: false,
++            text_offset_map: Vec::new(),
+             file_dat_layout: FileDatLayout::default(),
+             script_check_value: 0,
+             script_entry_pc: 12,

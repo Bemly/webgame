@@ -14,7 +14,8 @@ git submodule update --init --recursive
 |---|---|
 | Rust | 需要 `rustup target add wasm32-unknown-unknown` |
 | `wasm-bindgen` CLI | **必须与 `upstream/softpal-rs/Cargo.lock` 里的 `wasm-bindgen` 同版本**（当前 0.2.130） |
-| `zstd` | 打包资源用，1.5+ |
+| `binaryen` (`wasm-opt`) | release 构建后置优化与段剥离（`brew install binaryen`） |
+| `brotli` / `zstd` | 打包资源默认 `brotli -q 11`（并预压 `.wasm.br`）；`--codec=zstd` 需 `zstd` 1.5+ |
 | Python | 3.10+，另需 `fonttools`（`pip install fonttools`） |
 
 `wasm-bindgen` 不在 PATH 里时用 `WASM_BINDGEN=/path/to/wasm-bindgen ./scripts/build-wasm.sh`。
@@ -25,7 +26,7 @@ git submodule update --init --recursive
 ./scripts/apply-patches.sh
 ```
 
-对 submodule 依次应用 `patches/softpal-rs/0001..0005`。已应用过的会自动跳过，
+对 submodule 依次应用 `patches/softpal-rs/0001..0020`。已应用过的会自动跳过，
 想回到上游原样：`git -C upstream/softpal-rs checkout . && git -C upstream/softpal-rs clean -fd`。
 
 ## 2. 编 wasm
@@ -38,27 +39,33 @@ git submodule update --init --recursive
 
 ```bash
 cd upstream/softpal-rs
-cargo build -p pal-vm --release --target wasm32-unknown-unknown
+cargo build -p pal-vm --release --no-default-features --features device-audio --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir ../../frontend/pkg \
   target/wasm32-unknown-unknown/release/pal_vm.wasm
+wasm-opt -Os --strip-debug --strip-producers --enable-bulk-memory \
+  --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+  ../../frontend/pkg/pal_vm_bg.wasm -o ../../frontend/pkg/pal_vm_bg.wasm
+brotli -q 11 -f -o ../../frontend/pkg/pal_vm_bg.wasm.br ../../frontend/pkg/pal_vm_bg.wasm
 ```
 
-产物落在 `frontend/pkg/`（`pal_vm.js`、`pal_vm_bg.wasm`、`.d.ts`），已被 `.gitignore` 忽略。
-当前 wasm 大小约 14.0 MB（未压缩）。
+产物落在 `frontend/pkg/`（`pal_vm.js`、`pal_vm_bg.wasm`、`.br`、`.d.ts`，`frontend2/pkg` 软链复用），已被 `.gitignore` 忽略。
+当前 release wasm 大小约 **1.93 MiB**（未压缩），`brotli -q 11` 预压后 **638 KiB**。
 
 ## 3. 打包游戏资源
 
 ```bash
-python3 tools/pack_game.py "<游戏目录路径>" [输出目录] [--pal-dll=<Pal.dll 路径>]
+python3 tools/pack_game.py "<游戏目录路径>" [输出目录] [--pal-dll=<Pal.dll 路径>] [--title=<显示标题>]
 ```
 
 - 输出目录默认 `frontend/static/`，产出 `game.json` + `game.spk`。
+- 自动剔除 Windows `.exe` 及除 `dll/Pal.dll` 外的 `.dll`。
 - `--pal-dll` 不填时会在游戏目录里找 `_windows_only/dll/Pal.dll`、`dll/Pal.dll`；
-  都没有就只告警（registered 扩展会降级为 Skip）。
-- 字体：若游戏自带 `alyce20241129.ttf`（汉化补丁），按 `data/TEXT.DAT` + `data/SCRIPT.SRC`
-  实际出现的码位切子集，再以 `fonts/game.ttf` 等别名暴露给引擎。
+  都没有会告警（registered 扩展与 `last_path_wins` 覆盖顺序会失效）。
+- 字体：若游戏自带 `alyce*.ttf` / `sc_font.ttf`，按 `data/TEXT.DAT` + `data/SCRIPT.SRC` + `uif_config.json` 实际码位切子集，再以 `fonts/game*.ttf` 别名暴露给引擎。
 
-当前基准：227.30 MB → 176.96 MB（省 22.15%），4 线程约 20 秒。
+当前基准（brotli `-q 11` + PAC 合并去重 + AVIF 遮罩 + HEVC 表情重编 + Ogg Opus 音频）：
+- 1 号：原始 157.82 MiB → 打包 **126.36 MiB**
+- 2 号：原始 180.27 MiB → 打包 **124.43 MiB**
 
 ## 4. 本地预览
 
@@ -71,8 +78,7 @@ python3 tools/pack_game.py "<游戏目录路径>" [输出目录] [--pal-dll=<Pal
 首次需要证书：`./scripts/gen-cert.sh`（写入 `frontend/.certs/`，不入库）。
 手机访问用 `https://<本机IP>:8123/`，自签警告选「继续访问」。
 
-**必须**在浏览器里启用 `DecompressionStream('zstd')`。Zen/Firefox 需在 `about:config` 打开
-`dom.compression_streams.zstd.enabled`；否则第一次解压就报错。
+**必须**使用支持 `DecompressionStream('brotli')` 的浏览器（Firefox / Zen 原生支持；Chrome / Edge 暂不支持）。
 
 ## 5. 部署
 

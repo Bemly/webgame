@@ -24,7 +24,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from typing import Iterator
 import shutil
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,6 +51,14 @@ DEFAULT_CODEC = "brotli"
 FONT_ALIASES = ["fonts/game-ui.ttf", "fonts/game.ttf", "fonts/game-jp.ttf"]
 
 
+EXCLUDE_ROOT_FILES = {
+    "readme.md",
+    "readme.txt",
+    "startup_readme.txt",
+    "winmm.ini",
+}
+
+
 def collect(root: str) -> list[tuple[str, str]]:
     out = []
     for base, dirs, names in os.walk(root):
@@ -57,9 +67,15 @@ def collect(root: str) -> list[tuple[str, str]]:
             if name.startswith("."):
                 continue
             rel = os.path.relpath(os.path.join(base, name), root).replace(os.sep, "/")
+            rel_lower = rel.lower()
             # 工具产物/备份不随包分发：titleloop.bak 是脚本修复前的备份,
-            # *.offsets / *.utf8 是汉化工具的中间产物,README 是仓库说明。
-            if rel.endswith((".bak", ".offsets", ".utf8")) or rel == "README.md":
+            # *.offsets / *.utf8 是汉化工具的中间产物。
+            if rel_lower.endswith((".bak", ".offsets", ".utf8")) or rel_lower in EXCLUDE_ROOT_FILES:
+                continue
+            # Windows 原生可执行文件与除 Pal.dll 外的 DLL 浏览器端完全用不到。
+            if rel_lower.endswith(".exe"):
+                continue
+            if rel_lower.endswith(".dll") and rel_lower not in ("dll/pal.dll", "pal.dll"):
                 continue
             full = os.path.join(base, name)
             if os.path.isfile(full):
@@ -75,27 +91,88 @@ def sha1_file(path: str) -> str:
     return h.hexdigest()
 
 
+TEXT_TABLE_MAGIC = re.compile(rb"[\$_]?TEXT_LIST__\d+%")
+
+
+def text_records(blob: bytes) -> Iterator[bytes]:
+    """Iterate the raw text bytes of each record in a plaintext TEXT.DAT.
+
+    The header is `$TEXT_LIST__N%` padded with NULs to the first record; its
+    length differs between releases (16 bytes for the older tables, 20 for the
+    `_TEXT_LIST__7%` layout), so it is located by scanning rather than assumed.
+    Hard-coding it parsed every record one field off and left the font subset
+    without the glyphs the text actually needs.
+    """
+    match = TEXT_TABLE_MAGIC.match(blob)
+    if not match:
+        return
+    position = match.end()
+    while position < len(blob) and blob[position] == 0:
+        position += 1
+    while position + 4 <= len(blob):
+        end = blob.find(b"\0", position + 4)
+        if end < 0:
+            break
+        yield blob[position + 4:end]
+        position = end + 1
+
+
+def decode_text_table(blob: bytes) -> str:
+    """Decode a plaintext TEXT.DAT with the encoding it is actually written in.
+
+    UTF-8 releases are strict UTF-8 throughout; the older localized tables are
+    Shift-JIS with private-use glyph mapping. Trying strict UTF-8 first keeps
+    the codepoint set exact for the former and unchanged for the latter.
+    """
+    records = list(text_records(blob))
+    try:
+        return "".join(record.decode("utf-8") for record in records)
+    except UnicodeDecodeError:
+        return "".join(record.decode("shift_jis", "replace") for record in records)
+
+
+def substitution_codepoints(root: str) -> set[int]:
+    """AI 汉化 substitution 表的字符：显示文本是替换之后的，子集必须覆盖。
+
+    `uif_config.json` 的 `character_substitution` 把表内源字符逐字换成目标字符
+    （这→这、麼→么、堯→啊 …）在**运行时**生效，磁盘上的 TEXT.DAT 里没有这些
+    目标字符。只按 TEXT.DAT 取码位会让字体缺一大片简体字：2 号实测「别这么
+    过关啊」全被画成空白。
+    """
+    path = os.path.join(root, "uif_config.json")
+    if not os.path.isfile(path):
+        return set()
+    try:
+        config = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return set()
+    table = config.get("character_substitution") or {}
+    text = str(table.get("source_characters", "")) + str(table.get("target_characters", ""))
+    return {ord(c) for c in text}
+
+
 def used_codepoints(root: str) -> set[int]:
     """文本实际用到的码位，用来切字体子集。
 
     有 TEXT.DAT.utf8 时按真 Unicode 取（此时 alyce 的 cmap 直接指向正确字形）；
-    否则退回 SJIS 解码后的码位（私用映射版本）。
+    否则按 TEXT.DAT 自身实际编码取。AI 汉化的字符替换表另行并入。
     """
     points: set[int] = set()
     for lo, hi in ((0x20, 0x7E), (0x3000, 0x303F), (0xFF01, 0xFF5E),
                    (0x2010, 0x201F), (0x2026, 0x2026), (0x00A0, 0x00FF)):
         points.update(range(lo, hi + 1))
+    points.update(substitution_codepoints(root))
 
     utf8_text = os.path.join(root, "data", "TEXT.DAT.utf8")
     if os.path.isfile(utf8_text):
-        blob = open(utf8_text, "rb").read()
-        position = 0x10
-        while position + 4 <= len(blob):
-            end = blob.find(b"\0", position + 4)
-            if end < 0:
-                break
-            points.update(ord(c) for c in blob[position + 4:end].decode("utf-8", "replace"))
-            position = end + 1
+        # 主版 + 全部语言变体(TEXT.DAT.utf8.*)的码位都要进字体子集,
+        # 否则悬浮窗切到另一个翻译版本时会缺字形。
+        variants = [utf8_text]
+        variants += [os.path.join(root, "data", f) for f in os.listdir(os.path.join(root, "data"))
+                     if f.startswith("TEXT.DAT.utf8.")]
+        for vpath in variants:
+            blob = open(vpath, "rb").read()
+            points.update(ord(c) for c in decode_text_table(blob))
         script = os.path.join(root, "data", "SCRIPT.SRC")
         if os.path.isfile(script):
             points.update(ord(c) for c in open(script, "rb").read().decode("cp932", "replace"))
@@ -104,17 +181,10 @@ def used_codepoints(root: str) -> set[int]:
     text_dat = os.path.join(root, "data", "TEXT.DAT")
     if os.path.isfile(text_dat):
         blob = open(text_dat, "rb").read()
-        # 明文表以 "$TEXT_LIST__3" + 16B 头开始；加密表（$ 开头但非明文）
-        # 这里不猜解，交给调用方回退整份字体。
-        if blob[:16].find(b"TEXT_LIST") < 0:
+        # 加密表（$ 开头但非明文）这里不猜解，交给调用方回退整份字体。
+        if not TEXT_TABLE_MAGIC.match(blob):
             return points
-        position = 0x10
-        while position + 4 <= len(blob):
-            end = blob.find(b"\0", position + 4)
-            if end < 0:
-                break
-            points.update(ord(c) for c in blob[position + 4:end].decode("shift_jis", "replace"))
-            position = end + 1
+        points.update(ord(c) for c in decode_text_table(blob))
 
     script = os.path.join(root, "data", "SCRIPT.SRC")
     if os.path.isfile(script):
@@ -132,8 +202,9 @@ def subset_font(font_path: str, root: str, workdir: str) -> str:
     with open(uni_path, "w", encoding="utf-8") as fh:
         fh.write(",".join(f"U+{code:04X}" for code in sorted(points)))
     dst = os.path.join(workdir, "game-font-subset.ttf")
+    subset_cmd = [shutil.which("pyftsubset")] if shutil.which("pyftsubset") else [sys.executable, "-m", "fontTools.subset"]
     subprocess.run(
-        ["pyftsubset", font_path, f"--unicodes-file={uni_path}", f"--output-file={dst}",
+        subset_cmd + [font_path, f"--unicodes-file={uni_path}", f"--output-file={dst}",
          "--drop-tables+=DSIG", "--recalc-bounds", "--no-hinting"],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
@@ -198,6 +269,7 @@ def main() -> None:
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
     pal_flag = next((f.split("=", 1)[1] for f in flags if f.startswith("--pal-dll=")), None)
     codec = next((f.split("=", 1)[1] for f in flags if f.startswith("--codec=")), DEFAULT_CODEC)
+    title_flag = next((f.split("=", 1)[1] for f in flags if f.startswith("--title=")), None)
     if codec not in ("brotli", "zstd"):
         raise SystemExit(f"--codec 只接受 brotli / zstd，收到 {codec!r}")
     print(f"[pack] 压缩器 {codec}", flush=True)
@@ -230,6 +302,10 @@ def main() -> None:
         else:
             print("[pack] 警告：缺少 TEXT.DAT.offsets，脚本偏移将失效", flush=True)
 
+    # 文本语言变体(.gemini / .orig)由 collect() 直接收录——它们以变体后缀
+    # 结尾,不触发 .utf8 / .offsets 的排除规则;主版 TEXT.DAT.utf8 / .offsets
+    # 被排除并由上面的替换逻辑进包(nls=utf8 路径)。
+
     present = {n.lower() for n, _ in files}
     if "dll/pal.dll" not in present:
         if pal_dll:
@@ -242,7 +318,7 @@ def main() -> None:
     # 字体按实际用到的码位切子集：4.4MB -> 约 0.44MB，映射关系原样保留。
     patch_font = next(
         (p for n, p in files
-         if os.path.basename(n).lower() in ("alyce20241129.ttf", "alyce.ttf")),
+         if os.path.basename(n).lower() in ("alyce20241129.ttf", "alyce.ttf", "sc_font.ttf")),
         None,
     )
     if patch_font:
@@ -313,7 +389,7 @@ def main() -> None:
         "format": "spk1",
         "version": version,
         "nls": text_nls,
-        "title": os.path.basename(root.rstrip(os.sep)),
+        "title": title_flag or os.path.basename(root.rstrip(os.sep)),
         "raw": total_raw,
         "packed": cursor,
         "entries": entries,

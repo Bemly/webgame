@@ -1,0 +1,251 @@
+diff --git a/crates/pal-vm/src/avfd_export.rs b/crates/pal-vm/src/avfd_export.rs
+index 7efa0a2..9a4b78a 100644
+--- a/crates/pal-vm/src/avfd_export.rs
++++ b/crates/pal-vm/src/avfd_export.rs
+@@ -24,6 +24,10 @@ struct Cli {
+     /// 只导出 base 名（小写）以该前缀开头的链
+     #[arg(long)]
+     only: Option<String>,
++    /// 只导出指定 pac 的链（逗号分隔，如 st1；face1/st1 与 face/st 条目
++    /// 同名，--only 按前缀无法区分，需要按 pac 过滤）
++    #[arg(long)]
++    pac: Option<String>,
+     /// 跳过差分数少于该值的链（链太小不值得整链替换）
+     #[arg(long, default_value_t = 1)]
+     min_diffs: usize,
+@@ -61,6 +65,11 @@ fn main() -> Result<()> {
+         let base = p.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+         ORDER.iter().position(|o| *o == base).unwrap_or(ORDER.len())
+     });
++    // face1/st1 与 face/st 是「同命名空间的追加差分包」:条目名完全重名但
++    // 内容不同。全局索引 or_insert 只会保留 ORDER 在前的那份,差分链收集
++    // 必须按 pac 内条目遍历,base 解析也要同 pac 优先,否则 face1/st1 永远
++    // 收不到链(2 号实测 0 链)。
++    let mut per_pac: BTreeMap<String, Vec<(String, u32, u32)>> = BTreeMap::new();
+     for pac_path in &pac_files {
+         let bytes = fs::read(pac_path)?;
+         if bytes.get(0..4) != Some(b"PAC ") {
+@@ -82,6 +91,10 @@ fn main() -> Result<()> {
+                 offset: data_off,
+                 size,
+             });
++            per_pac
++                .entry(pac_stem.clone())
++                .or_default()
++                .push((name.to_ascii_lowercase(), data_off, size));
+         }
+     }
+     println!("index: {} entries", index.len());
+@@ -91,6 +104,7 @@ fn main() -> Result<()> {
+ 
+     // 2. 收集所有差分：diff_name -> (base_name, patch 几何, entry_size)
+     struct DiffInfo {
++        pac: String,
+         base: String,
+         ox: i32,
+         oy: i32,
+@@ -99,20 +113,19 @@ fn main() -> Result<()> {
+         entry_size: u32,
+         blob: Vec<u8>,
+     }
+-    let mut diffs: BTreeMap<String, DiffInfo> = BTreeMap::new();
+-    let mut bases: BTreeMap<String, u32> = BTreeMap::new(); // name -> entry_size
+-    for (name_l, e) in &index {
+-        let blob = {
+-            if cached_pac.as_deref() != Some(e.pac.as_str()) {
+-                cached_bytes = fs::read(cli.root.join(format!("{}.pac", e.pac)))?;
+-                cached_pac = Some(e.pac.clone());
+-            }
+-            let s = e.offset as usize;
+-            let l = e.size as usize;
+-            match cached_bytes.get(s..s + l) {
+-                Some(b) => b.to_vec(),
+-                None => continue,
+-            }
++    let mut diffs: BTreeMap<(String, String), DiffInfo> = BTreeMap::new();
++    let mut bases: BTreeMap<(String, String), u32> = BTreeMap::new(); // (pac, name) -> entry_size
++    for (pac_stem, entries) in &per_pac {
++        if cached_pac.as_deref() != Some(pac_stem.as_str()) {
++            cached_bytes = fs::read(cli.root.join(format!("{}.pac", pac_stem)))?;
++            cached_pac = Some(pac_stem.clone());
++        }
++        for (name_l, off, size) in entries {
++        let s = *off as usize;
++        let l = *size as usize;
++        let blob = match cached_bytes.get(s..s + l) {
++            Some(b) => b.to_vec(),
++            None => continue,
+         };
+         if blob.get(0..4) == Some(b"PGD3") && blob.len() >= 0x38 {
+             let name_bytes = blob.get(0x0E..0x30).unwrap_or(&[]);
+@@ -126,14 +139,15 @@ fn main() -> Result<()> {
+             let pw = u16::from_le_bytes(blob[0x08..0x0A].try_into().unwrap()) as usize;
+             let ph = u16::from_le_bytes(blob[0x0A..0x0C].try_into().unwrap()) as usize;
+             diffs.insert(
+-                name_l.clone(),
++                (pac_stem.clone(), name_l.clone()),
+                 DiffInfo {
++                    pac: pac_stem.clone(),
+                     base: base_name.to_ascii_lowercase(),
+                     ox,
+                     oy,
+                     pw,
+                     ph,
+-                    entry_size: e.size,
++                    entry_size: *size,
+                     blob,
+                 },
+             );
+@@ -141,17 +155,35 @@ fn main() -> Result<()> {
+             || blob.get(0..3) == Some(&[0xff, 0xd8, 0xff])
+             || blob.starts_with(b"\x89PNG")
+         {
+-            bases.insert(name_l.clone(), e.size);
++            bases.insert((pac_stem.clone(), name_l.clone()), *size);
++        }
+         }
+     }
+     // base -> 它的差分列表
+-    let mut chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
++    let mut chains: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+     for (dn, di) in &diffs {
+-        chains.entry(di.base.clone()).or_default().push(dn.clone());
++        chains
++            .entry((di.pac.clone(), di.base.clone()))
++            .or_default()
++            .push(dn.clone());
+     }
+     println!("bases: {}, diffs: {}, chains: {}", bases.len(), diffs.len(), chains.len());
+ 
+-    let mut read_entry = |key: &str| -> Option<Vec<u8>> {
++    // base/差分解析:pac 内优先(同名跨包时差分必须盖在同 pac 的 base 上)
++    let mut read_entry_in = |pac_hint: &str, key: &str| -> Option<Vec<u8>> {
++        if let Some(entries) = per_pac.get(pac_hint) {
++            if let Some((_, off, size)) = entries.iter().find(|(n, _, _)| n == key) {
++                if cached_pac.as_deref() != Some(pac_hint) {
++                    cached_bytes = fs::read(cli.root.join(format!("{}.pac", pac_hint))).ok()?;
++                    cached_pac = Some(pac_hint.to_string());
++                }
++                let s = *off as usize;
++                let l = *size as usize;
++                if let Some(b) = cached_bytes.get(s..s + l) {
++                    return Some(b.to_vec());
++                }
++            }
++        }
+         let e = index.get(key)?;
+         let (pac, offset, size) = (e.pac.clone(), e.offset, e.size);
+         if cached_pac.as_deref() != Some(pac.as_str()) {
+@@ -167,30 +199,31 @@ fn main() -> Result<()> {
+     let mut tsv = std::io::BufWriter::new(tsv_file);
+     writeln!(tsv, "kind\tpac\tname\tbase\tpatch\tw\th\tmask_ratio\traw_size\tentry_size")?;
+ 
+-    let mut raw_name_of = |name: &str| -> String {
+-        let e = &index[name];
+-        format!("{}__{}.raw", e.pac, name)
+-    };
+-
+     let mut processed = 0usize;
+-    for (base_name, diff_names) in &chains {
++    for ((pac_stem, base_name), diff_names) in &chains {
+         if let Some(prefix) = &cli.only {
+             if !base_name.starts_with(prefix) {
+                 continue;
+             }
+         }
++        if let Some(pac_filter) = &cli.pac {
++            let allowed: Vec<&str> = pac_filter.split(',').map(str::trim).collect();
++            if !allowed.contains(&pac_stem.as_str()) {
++                continue;
++            }
++        }
+         if diff_names.len() < cli.min_diffs {
+             continue;
+         }
+-        if !bases.contains_key(base_name) {
++        if !bases.contains_key(&(pac_stem.clone(), base_name.clone())) {
+             continue; // base 也是 PGD3（嵌套链）：暂不处理
+         }
+-        let base_blob = match read_entry(base_name) {
++        let base_blob = match read_entry_in(pac_stem, base_name) {
+             Some(b) => b,
+             None => continue,
+         };
+         let mut resolver_ok = |res: &str| -> Result<Vec<u8>> {
+-            read_entry(&res.to_ascii_lowercase())
++            read_entry_in(pac_stem, &res.to_ascii_lowercase())
+                 .ok_or_else(|| anyhow::anyhow!("resolver miss {res}"))
+         };
+         let base_img = match pal_vm::image::decode_image_with_resolver(&base_blob, &mut |r| resolver_ok(r)) {
+@@ -202,7 +235,7 @@ fn main() -> Result<()> {
+         };
+         let bw = base_img.width as usize;
+         // base raw
+-        let base_raw = raw_name_of(base_name);
++        let base_raw = format!("{}__{}.raw", pac_stem, base_name);
+         {
+             let mut f = fs::File::create(raw_dir.join(&base_raw))?;
+             f.write_all(b"RAW1")?;
+@@ -212,22 +245,24 @@ fn main() -> Result<()> {
+         }
+         writeln!(
+             tsv, "BASE\t{}\t{}\t\t\t{}\t{}\t{:.4}\t{}\t{}",
+-            index[base_name].pac, base_name,
++            pac_stem, base_name,
+             base_img.width, base_img.height, 1.0,
+-            12 + base_img.rgba.len(), bases[base_name]
++            12 + base_img.rgba.len(),
++            bases[&(pac_stem.clone(), base_name.clone())]
+         )?;
+ 
+         for dn in diff_names {
+             let di = &diffs[dn];
++            let dn_name = &dn.1;
+             let orig = match pal_vm::image::decode_image_with_resolver(&di.blob, &mut |r| resolver_ok(r)) {
+                 Ok(i) => i,
+                 Err(err) => {
+-                    eprintln!("  diff decode fail {dn}: {err}");
++                    eprintln!("  diff decode fail {dn_name}: {err}");
+                     continue;
+                 }
+             };
+             if orig.width != base_img.width || orig.height != base_img.height {
+-                eprintln!("  size mismatch {dn}: {}x{} vs base {}x{}", orig.width, orig.height, base_img.width, base_img.height);
++                eprintln!("  size mismatch {dn_name}: {}x{} vs base {}x{}", orig.width, orig.height, base_img.width, base_img.height);
+                 continue;
+             }
+             // patch 区域内的掩码（RGB 任何字节变化即算变化；alpha 差异也算）
+@@ -272,7 +307,7 @@ fn main() -> Result<()> {
+                     }
+                 }
+             }
+-            let raw = raw_name_of(dn);
++            let raw = format!("{}__{}.raw", pac_stem, dn_name);
+             {
+                 let mut f = fs::File::create(raw_dir.join(&raw))?;
+                 f.write_all(b"RAW1")?;
+@@ -283,7 +318,7 @@ fn main() -> Result<()> {
+             let ratio = if total > 0 { changed as f64 / total as f64 } else { 0.0 };
+             writeln!(
+                 tsv, "DIFF\t{}\t{}\t{}\t{}x{}@{},{}\t{}\t{}\t{:.4}\t{}\t{}",
+-                index[dn].pac, dn, base_name,
++                pac_stem, dn_name, base_name,
+                 di.pw, di.ph, di.ox, di.oy,
+                 orig.width, orig.height, ratio,
+                 12 + rgba.len(), di.entry_size
+diff --git a/crates/pal-vm/src/runtime.rs b/crates/pal-vm/src/runtime.rs
+index 44fe02b..607a9ac 100644
+--- a/crates/pal-vm/src/runtime.rs
++++ b/crates/pal-vm/src/runtime.rs
+@@ -15762,6 +15762,11 @@ impl ScriptRuntime {
+                         Ok(ini) => self.set_system_ini(ini),
+                         Err(err) => {
+                             log::warn!("SYSTEM.INI parse failed: {err}");
++                            // 解析失败也必须缓存（空 INI 与缺失时的兜底语义一致）。
++                            // 不缓存的话脚本每帧重试 open()：同步 XHR 风暴既浪费
++                            // I/O，其嵌套事件循环还会吞掉落在借用窗口内的鼠标
++                            // down/up 边沿 —— 标题菜单点击失灵就是这么来的。
++                            self.system_ini = Some(Default::default());
+                             return None;
+                         }
+                     }

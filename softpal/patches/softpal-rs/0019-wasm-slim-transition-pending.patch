@@ -1,0 +1,904 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4502f6b..2bd300f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,7 +26,7 @@ bytemuck = { version = "1.23", features = ["derive"] }
+ # verbose logs shipped in the wasm.
+ log = { version = "0.4", features = ["release_max_level_warn"] }
+ env_logger = "0.11"
+-kira = { path = "vendor/kira", version = "=0.12.1", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
++kira = { path = "vendor/kira", version = "=0.12.1", default-features = false }
+ ab_glyph = "0.2"
+ softbuffer = "0.4.8"
+ wmv-decoder = { path = "crates/na_wmv_player", default-features = false, features = ["video-only", "audio"] }
+@@ -35,8 +35,10 @@ na_mpeg2_decoder = { path = "crates/na_mpeg2_decoder" }
+ 
+ # 浏览器产物以体积+加载速度为先；native 桌面版走 --profile dev 或自带 opt-level。
+ [profile.release]
+-opt-level = 3
++opt-level = "s"
++lto = "fat"
+ codegen-units = 1
++panic = "abort"
+ strip = "debuginfo"
+ 
+ [patch.crates-io]
+diff --git a/crates/pal-vm/Cargo.toml b/crates/pal-vm/Cargo.toml
+index 2035297..1cde330 100644
+--- a/crates/pal-vm/Cargo.toml
++++ b/crates/pal-vm/Cargo.toml
+@@ -69,21 +69,23 @@ clap = { workspace = true, optional = true }
+ encoding_rs.workspace = true
+ env_logger = { workspace = true, optional = true }
+ log.workspace = true
+-kira.workspace = true
+ pal-asset.workspace = true
+ pal-script.workspace = true
+-na_mpeg2_decoder.workspace = true
+-png = "0.17"
+-jpeg-decoder = { version = "=0.3.2", default-features = false }
+ jpeg-encoder = { version = "0.6", optional = true, default-features = false }
+-symphonia = { version = "=0.5.5", default-features = false, features = ["mp1", "mp2", "mp3"] }
+ sha2 = { version = "=0.10.9", default-features = false }
+ pollster = { workspace = true, optional = true }
+ softbuffer = { workspace = true, optional = true }
+ wgpu = { workspace = true, optional = true }
+-wmv-decoder.workspace = true
+ winit = { workspace = true, optional = true }
+ 
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++kira = { workspace = true, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
++na_mpeg2_decoder.workspace = true
++png = "0.17"
++jpeg-decoder = { version = "=0.3.2", default-features = false }
++symphonia = { version = "=0.5.5", default-features = false, features = ["mp1", "mp2", "mp3"] }
++wmv-decoder.workspace = true
++
+ [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))'.dependencies]
+ libc = "0.2"
+ 
+@@ -95,6 +97,8 @@ android_logger = "0.15"
+ ndk-context = "0.1"
+ 
+ [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
++kira = { workspace = true, features = ["ogg", "vorbis", "wav", "pcm"] }
++symphonia = { version = "=0.5.5", default-features = false, features = ["ogg", "vorbis"] }
+ console_error_panic_hook = "0.1"
+ js-sys = "0.3"
+ wasm-bindgen = "0.2"
+@@ -109,6 +113,7 @@ web-sys = { version = "0.3", features = [
+     "CanvasRenderingContext2d",
+     "console",
+     "Document",
++    "DomRect",
+     "Element",
+     "Event",
+     "EventTarget",
+diff --git a/crates/pal-vm/src/audio.rs b/crates/pal-vm/src/audio.rs
+index c0b3eea..7c9f567 100644
+--- a/crates/pal-vm/src/audio.rs
++++ b/crates/pal-vm/src/audio.rs
+@@ -13,6 +13,7 @@ pub mod host_backend;
+ #[cfg(feature = "host-audio")]
+ use host_backend::HostBackend as DefaultBackend;
+ use pal_asset::{LoadedAsset, ResourceManager};
++#[cfg(not(target_arch = "wasm32"))]
+ use wmv_decoder::AsfWmaDecoder;
+ 
+ mod movie;
+@@ -1287,6 +1288,12 @@ fn is_encoded_audio(bytes: &[u8]) -> bool {
+         || bytes.starts_with(&[0xFF, 0xFB])
+ }
+ 
++#[cfg(target_arch = "wasm32")]
++fn decode_wma_sound(_bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
++    anyhow::bail!("WMA audio is unsupported in wasm builds")
++}
++
++#[cfg(not(target_arch = "wasm32"))]
+ fn decode_wma_sound(bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
+     let mut decoder = AsfWmaDecoder::open(Cursor::new(bytes.to_vec()))
+         .map_err(|err| anyhow::anyhow!("wma open failed: {err}"))?;
+@@ -1314,6 +1321,7 @@ fn decode_wma_sound(bytes: &[u8]) -> anyhow::Result<StaticSoundData> {
+     })
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn append_interleaved_pcm(frames: &mut Vec<Frame>, samples: &[f32], channels: usize) {
+     if channels <= 1 {
+         frames.extend(samples.iter().copied().map(Frame::from_mono));
+diff --git a/crates/pal-vm/src/audio/movie.rs b/crates/pal-vm/src/audio/movie.rs
+index a88990c..3261265 100644
+--- a/crates/pal-vm/src/audio/movie.rs
++++ b/crates/pal-vm/src/audio/movie.rs
+@@ -2,15 +2,24 @@
+ //! Container demuxing comes from the siglus_rs imports; MPEG audio decoding uses
+ //! the same Symphonia registry already used by Kira. No host decoder is invoked.
+ 
+-use super::{is_asf_container, Frame, StaticSoundData, StaticSoundSettings};
+-use anyhow::{bail, ensure, Context};
++use super::{Frame, StaticSoundData};
++use anyhow::ensure;
++
++#[cfg(not(target_arch = "wasm32"))]
++use super::{is_asf_container, StaticSoundSettings};
++#[cfg(not(target_arch = "wasm32"))]
++use anyhow::{bail, Context};
++#[cfg(not(target_arch = "wasm32"))]
+ use na_mpeg2_decoder::{Demuxer, StreamType};
++#[cfg(not(target_arch = "wasm32"))]
+ use std::{io::Cursor, sync::Arc};
++#[cfg(not(target_arch = "wasm32"))]
+ use symphonia::core::{
+     audio::SampleBuffer,
+     codecs::{CodecParameters, CodecType, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3},
+     formats::Packet,
+ };
++#[cfg(not(target_arch = "wasm32"))]
+ use wmv_decoder::{asf::AsfFile, AsfWmaDecoder};
+ 
+ const MAX_PCM_BYTES: usize = 256 * 1024 * 1024;
+@@ -20,15 +29,23 @@ const MAX_PCM_FRAMES: usize = MAX_PCM_BYTES / std::mem::size_of::<Frame>();
+ /// container has no audio stream; unsupported codecs and corrupt streams fail.
+ /// Leading gaps become silence, and samples preceding video time zero are cut.
+ pub fn decode_movie_audio(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
+-    if is_asf_container(bytes) {
+-        decode_asf(bytes)
+-    } else if bytes.starts_with(&[0, 0, 1, 0xba]) {
+-        decode_mpeg(bytes)
+-    } else if bytes.starts_with(&[0, 0, 1, 0xb3]) {
+-        // A raw MPEG video elementary stream cannot carry an audio track.
++    #[cfg(target_arch = "wasm32")]
++    {
++        let _ = bytes;
+         Ok(None)
+-    } else {
+-        bail!("unsupported movie audio container")
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        if is_asf_container(bytes) {
++            decode_asf(bytes)
++        } else if bytes.starts_with(&[0, 0, 1, 0xba]) {
++            decode_mpeg(bytes)
++        } else if bytes.starts_with(&[0, 0, 1, 0xb3]) {
++            // A raw MPEG video elementary stream cannot carry an audio track.
++            Ok(None)
++        } else {
++            bail!("unsupported movie audio container")
++        }
+     }
+ }
+ 
+@@ -83,14 +100,18 @@ fn samples_at_ms(rate: u32, ms: u64) -> anyhow::Result<usize> {
+     Ok(usize::try_from(u128::from(rate) * u128::from(ms) / 1000)?)
+ }
+ 
+-struct Timeline {
++#[cfg(not(target_arch = "wasm32"))]
++mod native_movie_audio {
++use super::*;
++
++pub(super) struct Timeline {
+     rate: u32,
+-    frames: Vec<Frame>,
++    pub(super) frames: Vec<Frame>,
+     last_timestamp: Option<i64>,
+ }
+ 
+ impl Timeline {
+-    fn new(rate: u32) -> anyhow::Result<Self> {
++    pub(super) fn new(rate: u32) -> anyhow::Result<Self> {
+         ensure!(rate > 0, "movie audio sample rate is zero");
+         Ok(Self {
+             rate,
+@@ -99,7 +120,7 @@ impl Timeline {
+         })
+     }
+ 
+-    fn append(
++    pub(super) fn append(
+         &mut self,
+         position: i64,
+         samples: &[f32],
+@@ -164,7 +185,7 @@ impl Timeline {
+     }
+ }
+ 
+-fn decode_asf(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
++pub(super) fn decode_asf(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
+     let mut object_offset = 0usize;
+     while object_offset < bytes.len() {
+         let object =
+@@ -222,7 +243,7 @@ fn decode_asf(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
+     Ok(Some(timeline.finish()?))
+ }
+ 
+-fn decode_mpeg(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
++pub(super) fn decode_mpeg(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
+     validate_program_stream(bytes)?;
+     let mut demux = Demuxer::new_auto();
+     let mut packets = Vec::new();
+@@ -304,7 +325,7 @@ fn decode_mpeg(bytes: &[u8]) -> anyhow::Result<Option<StaticSoundData>> {
+     Ok(Some(timeline.finish()?))
+ }
+ 
+-fn signed_pts_delta(value: i64, origin: i64) -> i64 {
++pub(super) fn signed_pts_delta(value: i64, origin: i64) -> i64 {
+     const WRAP: i64 = 1 << 33;
+     (value - origin + WRAP / 2).rem_euclid(WRAP) - WRAP / 2
+ }
+@@ -426,6 +447,13 @@ impl MpegAudioHeader {
+     }
+ }
+ 
++} // mod native_movie_audio
++
++#[cfg(not(target_arch = "wasm32"))]
++use native_movie_audio::{decode_asf, decode_mpeg};
++#[cfg(all(test, not(target_arch = "wasm32")))]
++use native_movie_audio::{signed_pts_delta, Timeline};
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/pal-vm/src/audio/source_format.rs b/crates/pal-vm/src/audio/source_format.rs
+index 49c2e73..1b8cb28 100644
+--- a/crates/pal-vm/src/audio/source_format.rs
++++ b/crates/pal-vm/src/audio/source_format.rs
+@@ -2,6 +2,7 @@
+ use super::{StaticSoundData, is_asf_container};
+ use std::io::Cursor;
+ use symphonia::core::io::MediaSourceStream;
++#[cfg(not(target_arch = "wasm32"))]
+ use wmv_decoder::AsfWmaDecoder;
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -53,9 +54,14 @@ pub(super) fn describe_decoded_source(
+     bytes: &[u8], sample_rate: u32, frame_count: usize,
+ ) -> anyhow::Result<PcmSourceFormat> {
+     if is_asf_container(bytes) {
+-        let decoder = AsfWmaDecoder::open(Cursor::new(bytes.to_vec()))
+-            .map_err(|error| anyhow::anyhow!("WMA format metadata: {error}"))?;
+-        return decoded_format(PcmSourceKind::Wma, sample_rate, frame_count, decoder.channels(), 16);
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let decoder = AsfWmaDecoder::open(Cursor::new(bytes.to_vec()))
++                .map_err(|error| anyhow::anyhow!("WMA format metadata: {error}"))?;
++            return decoded_format(PcmSourceKind::Wma, sample_rate, frame_count, decoder.channels(), 16);
++        }
++        #[cfg(target_arch = "wasm32")]
++        anyhow::bail!("WMA format metadata is unsupported in wasm builds");
+     }
+     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+         return wave_format(bytes);
+diff --git a/crates/pal-vm/src/effect.rs b/crates/pal-vm/src/effect.rs
+index 8dd9193..4a697e4 100644
+--- a/crates/pal-vm/src/effect.rs
++++ b/crates/pal-vm/src/effect.rs
+@@ -1,7 +1,7 @@
+ use crate::scene::{RectF, SolidQuad};
+ 
+ mod scene_transition;
+-pub(crate) use scene_transition::SceneTransition;
++pub(crate) use scene_transition::{SceneTransition, SceneTransitionCapture};
+ 
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct PalEffectSystem {
+diff --git a/crates/pal-vm/src/effect/scene_transition.rs b/crates/pal-vm/src/effect/scene_transition.rs
+index c892c13..daba1e7 100644
+--- a/crates/pal-vm/src/effect/scene_transition.rs
++++ b/crates/pal-vm/src/effect/scene_transition.rs
+@@ -7,13 +7,32 @@
+ use pal_asset::ResourceManager;
+ 
+ use super::PalEffectState;
+-use crate::image::decode_image;
++use crate::image::{decode_image, ImagePending};
+ use crate::scene::{
+     rasterize_scene_rgba, DrawCommand, FrameScene, RectF, SceneTexture, SceneTextureId, SpriteDraw,
+ };
+ 
+ mod sine_table;
+ 
++pub(crate) enum SceneTransitionCapture {
++    Ready(SceneTransition),
++    /// The transition mask image is being decoded asynchronously by the browser host;
++    /// caller should hold the previous frame and retry on the next tick.
++    Pending,
++    Unavailable,
++}
++
++#[cfg(test)]
++impl SceneTransitionCapture {
++    fn unwrap(self) -> SceneTransition {
++        match self {
++            Self::Ready(transition) => transition,
++            Self::Pending => panic!("SceneTransitionCapture::Pending"),
++            Self::Unavailable => panic!("SceneTransitionCapture::Unavailable"),
++        }
++    }
++}
++
+ pub(crate) struct SceneTransition {
+     pub start_ms: u32,
+     pub effect_id: u32,
+@@ -28,19 +47,26 @@ impl SceneTransition {
+         previous: &FrameScene,
+         resources: Option<&mut ResourceManager>,
+         generation: u64,
+-    ) -> Option<Self> {
++    ) -> SceneTransitionCapture {
+         let mask = if effect.effect_id >= 10 {
+-            let resources = resources?;
++            let Some(resources) = resources else {
++                return SceneTransitionCapture::Unavailable;
++            };
+             let name = format!("Mask{:02}.bmp", effect.effect_id - 10);
+-            let asset = resources
++            let Ok(asset) = resources
+                 .open(&format!("Mask\\{name}"))
+                 .or_else(|_| resources.open(&name))
+-                .ok()?;
++            else {
++                return SceneTransitionCapture::Unavailable;
++            };
+             let image = match decode_image(&asset.bytes) {
+                 Ok(image) => image,
++                Err(error) if error.downcast_ref::<ImagePending>().is_some() => {
++                    return SceneTransitionCapture::Pending;
++                }
+                 Err(error) => {
+                     log::warn!("transition mask {name}: {error}");
+-                    return None;
++                    return SceneTransitionCapture::Unavailable;
+                 }
+             };
+             // PAL consumes packed BGRA blue bytes in memory order. It does not
+@@ -50,13 +76,13 @@ impl SceneTransition {
+             None
+         };
+         if !matches!(effect.effect_id, 1..=3 | 5 | 6 | 10..=49) {
+-            return None;
++            return SceneTransitionCapture::Unavailable;
+         }
+         let mut pixels = rasterize_scene_rgba(previous);
+         if effect.effect_id == 5 {
+             pixels.fill(255);
+         }
+-        Some(Self {
++        SceneTransitionCapture::Ready(Self {
+             start_ms: effect.start_ms,
+             effect_id: effect.effect_id,
+             image: SceneTexture::rgba8(
+diff --git a/crates/pal-vm/src/engine.rs b/crates/pal-vm/src/engine.rs
+index b662b63..4544342 100644
+--- a/crates/pal-vm/src/engine.rs
++++ b/crates/pal-vm/src/engine.rs
+@@ -851,31 +851,50 @@ impl Engine {
+             .as_ref()
+             .and_then(ScriptRuntime::effect_render_state);
+         let mut scene = self.compose_scene(timing, logical_width, logical_height);
++        let mut transition_pending = false;
+         if let Some(effect) = effect {
+             if !self.scene_transition.as_ref().is_some_and(|transition| {
+                 transition.start_ms == effect.start_ms && transition.effect_id == effect.effect_id
+             }) {
+                 let previous = self.last_scene.as_ref().unwrap_or(&scene);
+-                self.scene_transition = SceneTransition::capture(
++                match SceneTransition::capture(
+                     effect,
+                     previous,
+                     self.resource_manager.as_mut(),
+                     timing.frame_index << 32,
+-                );
++                ) {
++                    crate::effect::SceneTransitionCapture::Ready(transition) => {
++                        self.scene_transition = Some(transition);
++                    }
++                    crate::effect::SceneTransitionCapture::Pending => {
++                        self.scene_transition = None;
++                        transition_pending = true;
++                        if let Some(prev) = self.last_scene.clone() {
++                            scene = prev;
++                        }
++                    }
++                    crate::effect::SceneTransitionCapture::Unavailable => {
++                        self.scene_transition = None;
++                    }
++                }
+             }
+             if let Some(transition) = self.scene_transition.as_mut() {
+                 transition.append(&mut scene, effect, self.task_system.pal_time_ms);
+-            } else if let Some(runtime) = self.runtime.as_mut() {
+-                // Native mask callbacks complete immediately when the file is missing.
+-                runtime.finish_scene_effect();
++            } else if !transition_pending {
++                if let Some(runtime) = self.runtime.as_mut() {
++                    // Native mask callbacks complete immediately when the file is missing.
++                    runtime.finish_scene_effect();
++                }
+             }
+         } else {
+             self.scene_transition = None;
+         }
+-        if let Some(runtime) = self.runtime.as_mut() {
+-            runtime.effect_frame_presented();
++        if !transition_pending {
++            if let Some(runtime) = self.runtime.as_mut() {
++                runtime.effect_frame_presented();
++            }
++            self.last_scene = Some(scene.clone());
+         }
+-        self.last_scene = Some(scene.clone());
+ 
+         if self.pal_debug || pal_debug_frame_enabled(timing.frame_index) {
+             let frame_events = runtime_tick
+diff --git a/crates/pal-vm/src/font.rs b/crates/pal-vm/src/font.rs
+index 27173c5..ef90e82 100644
+--- a/crates/pal-vm/src/font.rs
++++ b/crates/pal-vm/src/font.rs
+@@ -7,6 +7,7 @@ mod raster;
+ use bitmap::PalBitmapFont;
+ pub use native::PalDrawTextRect32;
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ static DEFAULT_TTF_BYTES: &[u8] = include_bytes!("default.ttf");
+ 
+ /// Release-specific native font semantics. Selection by script metadata is an
+@@ -512,25 +513,33 @@ impl PalFontSystem {
+ 
+ #[derive(Clone, Debug)]
+ pub struct PalFontFallback {
+-    font: FontRef<'static>,
++    font: Option<FontRef<'static>>,
+ }
+ 
+ impl PalFontFallback {
+-    /// Construct using the embedded default.ttf.  Panics only if the embedded file
+-    /// is corrupt (which would be a build-time error, not a runtime condition).
++    /// Construct using the embedded default.ttf on native targets.
++    /// On wasm32, games supply their own subsetted TTF inside the VFS bundle,
++    /// so we avoid embedding the 8.6 MB default.ttf into the WASM binary.
+     pub fn default_ttf() -> Self {
+-        for path in SYSTEM_CJK_FONT_CANDIDATES {
+-            let Ok(bytes) = std::fs::read(path) else {
+-                continue;
+-            };
+-            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+-            if let Ok(font) = FontRef::try_from_slice(leaked) {
+-                return Self { font };
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            for path in SYSTEM_CJK_FONT_CANDIDATES {
++                let Ok(bytes) = std::fs::read(path) else {
++                    continue;
++                };
++                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
++                if let Ok(font) = FontRef::try_from_slice(leaked) {
++                    return Self { font: Some(font) };
++                }
+             }
++            let font = FontRef::try_from_slice(DEFAULT_TTF_BYTES)
++                .expect("default.ttf embedded in pal-vm is not a valid TrueType font");
++            Self { font: Some(font) }
++        }
++        #[cfg(target_arch = "wasm32")]
++        {
++            Self { font: None }
+         }
+-        let font = FontRef::try_from_slice(DEFAULT_TTF_BYTES)
+-            .expect("default.ttf embedded in pal-vm is not a valid TrueType font");
+-        Self { font }
+     }
+ 
+     /// Build a fallback from caller-supplied TrueType bytes.
+@@ -541,17 +550,20 @@ impl PalFontFallback {
+         let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+         FontRef::try_from_slice(leaked)
+             .ok()
+-            .map(|font| Self { font })
++            .map(|font| Self { font: Some(font) })
+     }
+ 
+     /// Measure the pixel width of a single text line at the given pixel height.
+     /// Returns `(width_px, height_px)`.
+     pub fn measure_line(&self, text: &str, px_height: f32) -> (u32, u32) {
++        let Some(font) = &self.font else {
++            return (0, px_height.ceil() as u32);
++        };
+         let scale = PxScale::from(px_height);
+-        let scaled = self.font.as_scaled(scale);
++        let scaled = font.as_scaled(scale);
+         let width: f32 = text
+             .chars()
+-            .map(|c| scaled.h_advance(self.font.glyph_id(c)))
++            .map(|c| scaled.h_advance(font.glyph_id(c)))
+             .sum();
+         (width.ceil() as u32, px_height.ceil() as u32)
+     }
+@@ -568,8 +580,12 @@ impl PalFontFallback {
+         px_height: f32,
+         color_bgra: [u8; 4],
+     ) -> (u32, u32, Vec<u8>) {
++        let Some(font) = &self.font else {
++            let h = (px_height.ceil() as usize).max(1);
++            return (1, h as u32, vec![0u8; h * 4]);
++        };
+         let scale = PxScale::from(px_height);
+-        let scaled = self.font.as_scaled(scale);
++        let scaled = font.as_scaled(scale);
+ 
+         let (width, height) = self.measure_line(text, px_height);
+         let w = width.max(1) as usize;
+@@ -580,12 +596,12 @@ impl PalFontFallback {
+         let baseline_y = scaled.ascent();
+ 
+         for ch in text.chars() {
+-            let glyph_id = self.font.glyph_id(ch);
++            let glyph_id = font.glyph_id(ch);
+             let glyph =
+                 glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+             cursor_x += scaled.h_advance(glyph_id);
+ 
+-            if let Some(outlined) = self.font.outline_glyph(glyph) {
++            if let Some(outlined) = font.outline_glyph(glyph) {
+                 let bounds = outlined.px_bounds();
+                 // Some fallback fonts place shorter glyphs a pixel or two
+                 // above the bottom of the ideographic cell. PAL text uses a
+diff --git a/crates/pal-vm/src/font/native.rs b/crates/pal-vm/src/font/native.rs
+index 8086888..91583e0 100644
+--- a/crates/pal-vm/src/font/native.rs
++++ b/crates/pal-vm/src/font/native.rs
+@@ -408,10 +408,10 @@ impl PalFontSystem {
+     fn native_baseline(&self) -> i32 {
+         self.bitmap("").map_or_else(
+             || {
+-                self.fallback
+-                    .font
+-                    .as_scaled(PxScale::from(self.fallback_scale()))
+-                    .ascent() as i32
++                self.fallback.font.as_ref().map_or_else(
++                    || i32::from(self.layout_font_size()),
++                    |font| font.as_scaled(PxScale::from(self.fallback_scale())).ascent() as i32,
++                )
+             },
+             |font| font.baseline(self.layout_font_size()),
+         )
+@@ -432,14 +432,21 @@ impl PalFontSystem {
+                 });
+             }
+         }
++        let Some(font) = &self.fallback.font else {
++            return Ok(bitmap::BitmapGlyph {
++                metrics: PalBitmapGlyphRecord32::default(),
++                stride: 0,
++                coverage: Vec::new(),
++            });
++        };
+         let scale = PxScale::from(self.fallback_scale());
+-        let id = self.fallback.font.glyph_id(ch);
+-        let advance = self.fallback.font.as_scaled(scale).h_advance(id).trunc() as i32 as i16;
++        let id = font.glyph_id(ch);
++        let advance = font.as_scaled(scale).h_advance(id).trunc() as i32 as i16;
+         let mut metrics = PalBitmapGlyphRecord32 {
+             cell_inc_x: advance,
+             ..Default::default()
+         };
+-        let Some(outline) = self.fallback.font.outline_glyph(id.with_scale(scale)) else {
++        let Some(outline) = font.outline_glyph(id.with_scale(scale)) else {
+             return Ok(bitmap::BitmapGlyph {
+                 metrics,
+                 stride: 0,
+diff --git a/crates/pal-vm/src/lib.rs b/crates/pal-vm/src/lib.rs
+index 6b141f0..2f15e7c 100644
+--- a/crates/pal-vm/src/lib.rs
++++ b/crates/pal-vm/src/lib.rs
+@@ -36,7 +36,7 @@ pub mod sprite;
+ pub mod system;
+ pub mod task;
+ 
+-#[cfg(all(feature = "desktop", target_arch = "wasm32", target_os = "unknown"))]
++#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+ pub mod wasm_entry;
+ #[cfg(target_arch = "wasm32")]
+ pub mod wasm_render_gl;
+diff --git a/crates/pal-vm/src/msprite.rs b/crates/pal-vm/src/msprite.rs
+index 7be6a66..7e2c81f 100644
+--- a/crates/pal-vm/src/msprite.rs
++++ b/crates/pal-vm/src/msprite.rs
+@@ -1,12 +1,16 @@
+ use std::collections::BTreeMap;
++#[cfg(not(target_arch = "wasm32"))]
+ use std::io::Cursor;
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ mod mpeg;
+ mod audio;
+ use audio::MovieAudio;
+ use crate::audio::{AudioSystem, PalSoundGroup};
+ use crate::msprite::audio::native_decibels;
++#[cfg(not(target_arch = "wasm32"))]
+ use mpeg::MpegDecoder;
++#[cfg(not(target_arch = "wasm32"))]
+ use wmv_decoder::{AsfWmv2Decoder, YuvFrame};
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+@@ -43,21 +47,29 @@ impl MSpriteSystem {
+         name: impl Into<String>,
+         bytes: Vec<u8>,
+     ) -> anyhow::Result<LoadedMSprite> {
+-        let decoder = AsfWmv2Decoder::open(Cursor::new(bytes.clone()))?;
+-        let info = decoder.video_stream_info().clone();
+-        let mut source = FrameSource::Wmv(decoder);
+-        let first = next_presented(&mut source)?;
+-        let (width, height, rgba, pts_ms) = match first {
+-            Some(frame) => (frame.width, frame.height, frame.rgba, frame.pts_ms),
+-            None => {
+-                let rgba = vec![0; info.width.max(1) as usize * info.height.max(1) as usize * 4];
+-                (info.width.max(1), info.height.max(1), rgba, 0)
+-            }
+-        };
+-        let audio = MovieAudio::decode(&bytes, self.initial_gain());
+-        let loaded = self.insert_loaded(name.into(), bytes, source, width, height, rgba, pts_ms);
+-        self.entries.get_mut(&loaded.handle).unwrap().audio = audio;
+-        Ok(loaded)
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = (name, bytes);
++            anyhow::bail!("WMV video is unsupported in wasm builds; convert to MP4");
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let decoder = AsfWmv2Decoder::open(Cursor::new(bytes.clone()))?;
++            let info = decoder.video_stream_info().clone();
++            let mut source = FrameSource::Wmv(decoder);
++            let first = next_presented(&mut source)?;
++            let (width, height, rgba, pts_ms) = match first {
++                Some(frame) => (frame.width, frame.height, frame.rgba, frame.pts_ms),
++                None => {
++                    let rgba = vec![0; info.width.max(1) as usize * info.height.max(1) as usize * 4];
++                    (info.width.max(1), info.height.max(1), rgba, 0)
++                }
++            };
++            let audio = MovieAudio::decode(&bytes, self.initial_gain());
++            let loaded = self.insert_loaded(name.into(), bytes, source, width, height, rgba, pts_ms);
++            self.entries.get_mut(&loaded.handle).unwrap().audio = audio;
++            Ok(loaded)
++        }
+     }
+ 
+     pub fn load_movie(
+@@ -77,22 +89,30 @@ impl MSpriteSystem {
+         name: impl Into<String>,
+         bytes: Vec<u8>,
+     ) -> anyhow::Result<LoadedMSprite> {
+-        let audio = MovieAudio::decode(&bytes, self.initial_gain());
+-        let mut decoder = MpegDecoder::open(bytes).map_err(|err| anyhow::anyhow!(err))?;
+-        let Some(frame) = decoder.next_frame().map_err(|err| anyhow::anyhow!(err))? else {
+-            anyhow::bail!("mpeg stream produced no video frame");
+-        };
+-        let loaded = self.insert_loaded(
+-            name.into(),
+-            Vec::new(),
+-            FrameSource::Mpeg(decoder),
+-            frame.width,
+-            frame.height,
+-            frame.rgba,
+-            frame.pts_ms,
+-        );
+-        self.entries.get_mut(&loaded.handle).unwrap().audio = audio;
+-        Ok(loaded)
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = (name, bytes);
++            anyhow::bail!("MPEG-1/2 video is unsupported in wasm builds; convert to MP4");
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let audio = MovieAudio::decode(&bytes, self.initial_gain());
++            let mut decoder = MpegDecoder::open(bytes).map_err(|err| anyhow::anyhow!(err))?;
++            let Some(frame) = decoder.next_frame().map_err(|err| anyhow::anyhow!(err))? else {
++                anyhow::bail!("mpeg stream produced no video frame");
++            };
++            let loaded = self.insert_loaded(
++                name.into(),
++                Vec::new(),
++                FrameSource::Mpeg(decoder),
++                frame.width,
++                frame.height,
++                frame.rgba,
++                frame.pts_ms,
++            );
++            self.entries.get_mut(&loaded.handle).unwrap().audio = audio;
++            Ok(loaded)
++        }
+     }
+ 
+     /// ISOBMFF（H.264/HEVC in MP4）：字节交给宿主 `<video>` 播放。
+@@ -361,6 +381,7 @@ impl MSpriteSystem {
+                     // Keep even a one-picture stream visible for its declared
+                     // duration. There is no observed PTS interval in that case.
+                     let end = explicit_end.unwrap_or_else(|| match &entry.decoder {
++                        #[cfg(not(target_arch = "wasm32"))]
+                         FrameSource::Wmv(decoder) => decoder
+                             .duration_ms()
+                             .and_then(|end| u32::try_from(end).ok())
+@@ -368,6 +389,7 @@ impl MSpriteSystem {
+                             .unwrap_or_else(|| {
+                                 entry.current_pts_ms.saturating_add(entry.frame_duration_ms)
+                             }),
++                        #[cfg(not(target_arch = "wasm32"))]
+                         FrameSource::Mpeg(decoder) => entry
+                             .current_pts_ms
+                             .saturating_add(decoder.frame_duration_ms()),
+@@ -559,7 +581,9 @@ impl std::fmt::Debug for MSpriteEntry {
+ }
+ 
+ enum FrameSource {
++    #[cfg(not(target_arch = "wasm32"))]
+     Wmv(AsfWmv2Decoder<Cursor<Vec<u8>>>),
++    #[cfg(not(target_arch = "wasm32"))]
+     Mpeg(MpegDecoder),
+     Video(VideoBridgeDecoder),
+     #[cfg(test)]
+@@ -590,7 +614,7 @@ enum MovieContainer {
+ }
+ 
+ fn movie_container(bytes: &[u8]) -> MovieContainer {
+-    if mpeg::is_mpeg_packet(bytes) {
++    if bytes.starts_with(&[0x00, 0x00, 0x01, 0xBA]) || bytes.starts_with(&[0x00, 0x00, 0x01, 0xB3]) {
+         MovieContainer::Mpeg
+     } else if bytes.len() >= 4 && bytes[..4] == [0x30, 0x26, 0xB2, 0x75] {
+         MovieContainer::Wmv
+@@ -798,6 +822,7 @@ fn next_presented(source: &mut FrameSource) -> anyhow::Result<Option<PresentedFr
+             *next += usize::from(frame.is_some());
+             Ok(frame)
+         }
++        #[cfg(not(target_arch = "wasm32"))]
+         FrameSource::Wmv(decoder) => match decoder.next_frame()? {
+             Some(frame) => Ok(Some(PresentedFrame {
+                 pts_ms: frame.pts_ms,
+@@ -808,6 +833,7 @@ fn next_presented(source: &mut FrameSource) -> anyhow::Result<Option<PresentedFr
+             })),
+             None => Ok(None),
+         },
++        #[cfg(not(target_arch = "wasm32"))]
+         FrameSource::Mpeg(decoder) => {
+             match decoder.next_frame().map_err(|err| anyhow::anyhow!(err))? {
+                 Some(frame) => Ok(Some(PresentedFrame {
+@@ -838,7 +864,7 @@ fn restart_source(
+     bytes: &[u8],
+     loop_start: i32,
+ ) -> anyhow::Result<Option<PresentedFrame>> {
+-    let _ = loop_start;
++    let _ = (bytes, loop_start);
+     match source {
+         #[cfg(test)]
+         FrameSource::Frames { next, .. } => {
+@@ -849,12 +875,14 @@ fn restart_source(
+             decoder.restart();
+             Ok(None)
+         }
++        #[cfg(not(target_arch = "wasm32"))]
+         FrameSource::Wmv(decoder) => {
+             *decoder = AsfWmv2Decoder::open(Cursor::new(bytes.to_vec()))?;
+             // Decode forward on the presentation clock. Preroll must retain
+             // the frame before loop_start until the next frame is due.
+             Ok(None)
+         }
++        #[cfg(not(target_arch = "wasm32"))]
+         FrameSource::Mpeg(decoder) => {
+             // Rebuild reference pictures from the beginning; advance() prerolls
+             // on its presentation clock and keeps the preceding frame at start.
+@@ -869,6 +897,7 @@ pub const MSPRITE_STATE_STOPPED: u32 = 0x0000_0002;
+ pub const MSPRITE_STATE_FINISHED: u32 = 0x0000_0004;
+ pub const MSPRITE_STATE_LOOP: u32 = 0x8000_0000;
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn yuv420_to_rgba(frame: &YuvFrame) -> Vec<u8> {
+     let width = frame.width as usize;
+     let height = frame.height as usize;
+diff --git a/crates/pal-vm/src/wasm_entry.rs b/crates/pal-vm/src/wasm_entry.rs
+index b4467cd..19f3a38 100644
+--- a/crates/pal-vm/src/wasm_entry.rs
++++ b/crates/pal-vm/src/wasm_entry.rs
+@@ -11,13 +11,11 @@ use wasm_bindgen::prelude::*;
+ use wasm_bindgen::JsCast;
+ use web_sys::{HtmlCanvasElement, KeyboardEvent, MouseEvent};
+ 
+-use crate::app::build_engine;
+ use crate::audio::AudioConfig;
++use crate::engine::{Engine, EngineConfig, TraceConfig};
+ use crate::event::{InputEvent, MouseButton, PalEvent};
+ use crate::platform_time::Duration;
+-use crate::runtime::RuntimeStatus;
+-use crate::scene::rasterize_scene_rgba;
+-use crate::SenaConfig;
++use crate::runtime::{RuntimeStatus, ScriptRuntimeConfig};
+ 
+ #[wasm_bindgen]
+ pub fn start_sena_from_directory(
+@@ -148,22 +146,26 @@ impl WasmPlayer {
+         // 纯 GPU 路线：WebGL2 不可用即报错，不保留 CPU 光栅化回退。
+         let renderer = crate::wasm_render_gl::GlRenderer::new(&canvas)?;
+ 
+-        let mut engine = build_engine(&{
+-            let mut config = SenaConfig {
++        let mut engine = Engine::new({
++            let trace_script = trace_requested("script");
++            let trace_input = trace_requested("input");
++            EngineConfig {
+                 game_root: Some(PathBuf::from(".")),
+                 nls,
+                 audio: AudioConfig::default(),
+-                ..SenaConfig::default()
+-            };
+-            if trace_requested("script") {
+-                config.trace_script = true;
+-                config.trace_buttons = true;
+-                config.trace_text = true;
+-            }
+-            if trace_requested("input") {
+-                config.trace_input = true;
++                script_runtime: ScriptRuntimeConfig {
++                    trace: trace_script,
++                    ..ScriptRuntimeConfig::default()
++                },
++                trace: TraceConfig {
++                    script: trace_script,
++                    buttons: trace_script,
++                    text: trace_script,
++                    input: trace_input,
++                    ..TraceConfig::default()
++                },
++                ..EngineConfig::default()
+             }
+-            config
+         })
+         .map_err(|e| JsValue::from_str(&format!("create engine: {e:#}")))?;
+ 
+diff --git a/crates/pal-vm/tests/operand_fixture.rs b/crates/pal-vm/tests/operand_fixture.rs
+index 58a0801..3f05177 100644
+--- a/crates/pal-vm/tests/operand_fixture.rs
++++ b/crates/pal-vm/tests/operand_fixture.rs
+@@ -98,6 +98,7 @@ fn assets_with_script(entry_pc: u32, script_body: Vec<u8>) -> CoreAssets {
+             text_tunnel: false,
+             uif_substitution: None,
+             text_id_offsets: Default::default(),
++            text_offset_map: Default::default(),
+             text_dat_utf8: false,
+         script_check_value: 0,
+         script_entry_pc: entry_pc,
+diff --git a/crates/pal-vm/tests/runtime_fixture.rs b/crates/pal-vm/tests/runtime_fixture.rs
+index 68b00cf..dcc47bf 100644
+--- a/crates/pal-vm/tests/runtime_fixture.rs
++++ b/crates/pal-vm/tests/runtime_fixture.rs
+@@ -55,6 +55,7 @@ fn runtime_executes_basic_variable_arithmetic() {
+         text_tunnel: false,
+         uif_substitution: None,
+         text_id_offsets: Default::default(),
++        text_offset_map: Default::default(),
+         text_dat_utf8: false,
+         script_check_value: 0,
+         script_entry_pc: 12,
+@@ -104,6 +105,7 @@ fn window_extcalls_reach_host_queue_and_keep_script_mode_cache() {
+         native_build: Default::default(),
+         registered_softpal: false,
+         text_id_offsets: Default::default(),
++        text_offset_map: Default::default(),
+         text_dat_utf8: false,
+         text_tunnel: false,
+         uif_substitution: None,
+diff --git a/crates/pal-vm/tests/save_semantics_fixture.rs b/crates/pal-vm/tests/save_semantics_fixture.rs
+index dcfc2f8..ac2b937 100644
+--- a/crates/pal-vm/tests/save_semantics_fixture.rs
++++ b/crates/pal-vm/tests/save_semantics_fixture.rs
+@@ -76,6 +76,7 @@ fn assets(mut script: Vec<u8>) -> CoreAssets {
+             text_tunnel: false,
+             uif_substitution: None,
+             text_id_offsets: Default::default(),
++            text_offset_map: Default::default(),
+             text_dat_utf8: false,
+         script_check_value: 0,
+         script_entry_pc: 12,

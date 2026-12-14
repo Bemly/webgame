@@ -274,6 +274,16 @@ return `clicked @${{x|0}},${{y|0}}`;
                         {"type": "keyUp", "value": step["key"]},
                     ]}]})
                 log(f"key {step['key']}")
+            elif "keydown" in step:
+                m.send("WebDriver:PerformActions", {"actions": [{
+                    "type": "key", "id": "kb",
+                    "actions": [{"type": "keyDown", "value": step["keydown"]}]}]})
+                log(f"keydown {step['keydown']}")
+            elif "keyup" in step:
+                m.send("WebDriver:PerformActions", {"actions": [{
+                    "type": "key", "id": "kb",
+                    "actions": [{"type": "keyUp", "value": step["keyup"]}]}]})
+                log(f"keyup {step['keyup']}")
             elif "wait" in step:
                 time.sleep(step["wait"])
             elif "shot" in step:

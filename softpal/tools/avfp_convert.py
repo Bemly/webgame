@@ -262,6 +262,8 @@ def main() -> int:
     for r in rows:
         if r["kind"] != "DIFF":
             continue
+        if not r.get("patch"):
+            continue  # 无矩形信息的差分（如中断导出的残行）不参与 AVFP 改写
         wh, xy = r["patch"].split("@")
         w, h = (int(v) for v in wh.split("x"))
         x, y = (int(v) for v in xy.split(","))
@@ -276,8 +278,8 @@ def main() -> int:
         skipped_role = 0
         for name, blob in entries:
             ln = name.lower()
-            if not blob.startswith(MAGIC_DIFF_OLD):
-                continue
+            # 差分条目判定只看 raws 索引：允许重编任何旧格式（AVFD/AVFP/PGD3），
+            # 便于用 PGD3 原件真值 raws 重做上一代被污染的差分（黑环固化）。
             if (pac, ln) not in geom:
                 skipped_role += 1
                 continue

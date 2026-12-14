@@ -43,6 +43,7 @@ MIME = {
     ".wasm": "application/wasm",
     ".ttf": "font/ttf",
     ".png": "image/png",
+    ".avif": "image/avif",
     ".ico": "image/x-icon",
     ".spk": "application/octet-stream",
 }
@@ -64,15 +65,26 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def serve_file(self, path: str) -> None:
+        rng = self.headers.get("Range")
+        encoding = None
+        actual_path = path
+        # 非 Range 请求且非 .spk 时，优先返回同目录预压的 .br 文件（如 pal_vm_bg.wasm.br）
+        if not rng and not path.lower().endswith(".spk"):
+            ae = self.headers.get("Accept-Encoding", "")
+            if "br" in [tok.strip().split(";")[0].lower() for tok in ae.split(",")]:
+                br_path = path + ".br"
+                if os.path.isfile(br_path):
+                    actual_path = br_path
+                    encoding = "br"
+
         try:
-            size = os.path.getsize(path)
+            size = os.path.getsize(actual_path)
         except OSError:
             self.send_plain(404, b"not found")
             return
 
         start, end = 0, size - 1
         status = 200
-        rng = self.headers.get("Range")
         if rng:
             m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
             if m:
@@ -98,12 +110,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-cache")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+            self.send_header("Vary", "Accept-Encoding")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
         if self.command == "HEAD":
             return
-        with open(path, "rb") as fh:
+        with open(actual_path, "rb") as fh:
             fh.seek(start)
             remaining = length
             while remaining > 0:

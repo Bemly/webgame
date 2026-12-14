@@ -1,0 +1,191 @@
+diff --git a/crates/pal-vm/src/config.rs b/crates/pal-vm/src/config.rs
+index 0e9200e..88855ab 100644
+--- a/crates/pal-vm/src/config.rs
++++ b/crates/pal-vm/src/config.rs
+@@ -333,13 +333,92 @@ pub fn parse_system_ini(bytes: &[u8], nls: Nls) -> anyhow::Result<IniFile> {
+                 );
+                 Ok(ini)
+             }
+-            Err(engine) => Err(anyhow::anyhow!(
+-                "SYSTEM.INI decode failed as {nls:?} ({requested}) and as Shift-Jis ({engine})"
+-            )),
++            Err(engine) => {
++                // 汉化包会把原版 Shift-JIS 的 SYSTEM.INI 里个别字符串（最常见的
++                // 是 PRODUCT_NAME）直接用 GBK/GB18030 覆盖写入，于是同一个文件里
++                // 并存两种编码。整份文件因此过不了任何一个严格解码器，配置被整体
++                // 丢弃、字号/文本位置/文本框开关全部回退默认值——2 号实测表现为
++                // 文本窗完全不显示。这里只在整份解码失败时按行补救。
++                log::warn!(
++                    "SYSTEM.INI is not a single encoding ({nls:?}: {requested}; Shift-Jis: \
++                     {engine}); repaired line by line"
++                );
++                parse_ini_text(&decode_mixed_ini_text(bytes, nls))
++            }
+         },
+     }
+ }
+ 
++/// Decode an INI buffer whose lines may use different encodings.
++///
++/// Fast path is untouched: callers first try the requested NLS and then pure
++/// Shift-JIS over the whole buffer, so a normal single-encoding file costs
++/// exactly what it cost before (one `encoding_rs` decode) and this function is
++/// never reached. Only a file that fails both strict decodes is split on `\n`
++/// and repaired line by line, because that is how Chinese translation patches
++/// break these files: one rewritten string lands in a Shift-JIS document.
++///
++/// Each non-ASCII line is decoded by every candidate that accepts it and scored
++/// by [`mixed_text_score`]; ties keep the earlier candidate, with the caller's
++/// NLS first so a Chinese release keeps reading Chinese where it is ambiguous.
++fn decode_mixed_ini_text(bytes: &[u8], preferred: Nls) -> String {
++    let mut candidates = vec![preferred];
++    for candidate in [Nls::ShiftJis, Nls::Utf8, Nls::Gbk] {
++        if candidate != preferred {
++            candidates.push(candidate);
++        }
++    }
++    let mut text = String::with_capacity(bytes.len());
++    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
++        // 纯 ASCII 行原样保留：任何解码器都不会改它，省掉逐行尝试。
++        if line.iter().all(|byte| *byte < 0x80) {
++            text.push_str(&String::from_utf8_lossy(line));
++            continue;
++        }
++        let mut best: Option<(i32, String)> = None;
++        for candidate in &candidates {
++            let Ok(decoded) = candidate.decode(line) else {
++                continue;
++            };
++            let score = mixed_text_score(&decoded);
++            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
++                best = Some((score, decoded));
++            }
++        }
++        match best {
++            Some((_, decoded)) => text.push_str(&decoded),
++            // 没有任何候选能严格解出：按首选编码有损解码，至少保住键值行，
++            // 不让一个坏字节再拖垮整份配置。
++            None => {
++                let (decoded, _, _) = preferred.encoding().decode(line);
++                text.push_str(&decoded);
++            }
++        }
++    }
++    text
++}
++
++/// Rough "did this decoder read the line correctly" score.
++///
++/// Kana is the strong Japanese signal; private-use area, half-width katakana and
++/// replacement characters are almost exclusively what a wrong decoder leaves
++/// behind, so they count negative. Hanzi/kanji and CJK punctuation are neutral
++/// evidence either way and only break ties in favour of the richer reading.
++fn mixed_text_score(text: &str) -> i32 {
++    let mut score = 0;
++    for ch in text.chars() {
++        match ch as u32 {
++            0x3040..=0x30FF => score += 3,
++            0x3000..=0x303F | 0x4E00..=0x9FFF => score += 1,
++            0xFF61..=0xFF9F => score -= 4,
++            0xE000..=0xF8FF => score -= 8,
++            0xFFFD => score -= 50,
++            _ => {}
++        }
++    }
++    score
++}
++
+ /// Load and parse an INI file from disk with NLS decoding.
+ pub fn load_ini_nls(path: &Path, nls: Nls) -> anyhow::Result<IniFile> {
+     let bytes = vfs::read_all(path)
+@@ -395,3 +474,90 @@ pub fn load_system_ini(root: &Path, nls: Nls) -> anyhow::Result<Option<IniFile>>
+     }
+     Ok(Some(load_ini_nls(&path, nls)?))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// `SYSTEM.INI` as shipped by the Japanese original: one encoding, no repair.
++    fn sjis_ini() -> Vec<u8> {
++        let text = "[graphics]\r\nDEF_CG_WIDTH = 1280\r\nDEF_CG_HEIGHT = 720\r\n\
++                    [system]\r\nPRODUCT_NAME = \"魔王さまは勇者に勝てない！2\"\r\n\
++                    TEXT_DRAW_Y = 578\r\n";
++        Nls::ShiftJis.encode(text).expect("encode test fixture")
++    }
++
++    fn product_name(ini: &IniFile) -> &str {
++        ini.get("system")
++            .and_then(|section| section.get("product_name"))
++            .and_then(IniValue::as_str)
++            .expect("PRODUCT_NAME")
++    }
++
++    #[test]
++    fn single_encoding_ini_reads_exactly_as_before() {
++        let bytes = sjis_ini();
++        let repaired = parse_system_ini(&bytes, Nls::Utf8).expect("parses");
++        assert_eq!(product_name(&repaired), "魔王さまは勇者に勝てない！2");
++        // 快速路径必须与旧的「直接用 Shift-JIS 严格解」结果完全一致。
++        let direct = parse_ini_nls(&bytes, Nls::ShiftJis).expect("parses");
++        assert_eq!(repaired, direct);
++    }
++
++    /// A translation patch rewrote just PRODUCT_NAME in GBK inside an otherwise
++    /// Shift-JIS file. Dropping the whole file used to cost every text setting.
++    #[test]
++    fn gbk_line_inside_sjis_ini_is_repaired() {
++        let mut bytes = sjis_ini();
++        let gbk = Nls::Gbk
++            .encode("PRODUCT_NAME = \"性转魔王大人敌不过勇者！2 汉化测试\"\r\n")
++            .expect("encode gbk fixture");
++        // 先截掉原 PRODUCT_NAME 行，再拼上 GBK 版本，模拟两码并存。
++        let keep = Nls::ShiftJis
++            .encode("[graphics] DEF_CG_WIDTH = 1280\r\n[system]\r\n")
++            .expect("prefix");
++        bytes = keep;
++        bytes.extend_from_slice(&gbk);
++        bytes.extend_from_slice(
++            &Nls::ShiftJis
++                .encode("TEXT_DRAW_Y = 578\r\n")
++                .expect("suffix"),
++        );
++
++        assert!(
++            parse_ini_nls(&bytes, Nls::ShiftJis).is_err(),
++            "fixture must be rejected by the strict decoder, otherwise it tests nothing"
++        );
++        let ini = parse_system_ini(&bytes, Nls::Utf8).expect("mixed file parses");
++        assert_eq!(product_name(&ini), "性转魔王大人敌不过勇者！2 汉化测试");
++        // 纯 ASCII 的键值不受修复影响。
++        assert_eq!(
++            ini.get("system")
++                .and_then(|section| section.get("text_draw_y"))
++                .and_then(IniValue::as_int),
++            Some(578)
++        );
++    }
++
++    /// UTF-8 行混进 SJIS 文件时，评分要把「被 SJIS 解成乱码」的写法挑掉。
++    #[test]
++    fn utf8_line_inside_sjis_ini_is_repaired() {
++        let mut bytes = Nls::ShiftJis.encode("[system]\r\n").expect("prefix");
++        bytes.extend_from_slice("PRODUCT_NAME = \"中文标题 UTF-8\"\r\n".as_bytes());
++        let ini = parse_system_ini(&bytes, Nls::Utf8).expect("mixed file parses");
++        assert_eq!(product_name(&ini), "中文标题 UTF-8");
++    }
++
++    #[test]
++    fn unreadable_bytes_still_keep_the_ascii_keys() {
++        let mut bytes = Nls::ShiftJis.encode("[system]\r\nTEXT_DRAW_X = 290\r\n").expect("prefix");
++        bytes.extend_from_slice(b"PRODUCT_NAME = \"\xff\xff\xff\"\r\n");
++        let ini = parse_system_ini(&bytes, Nls::ShiftJis).expect("never drops the file");
++        assert_eq!(
++            ini.get("system")
++                .and_then(|section| section.get("text_draw_x"))
++                .and_then(IniValue::as_int),
++            Some(290)
++        );
++    }
++}

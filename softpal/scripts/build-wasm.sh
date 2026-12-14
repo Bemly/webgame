@@ -36,18 +36,14 @@ done
 
 # cpal 需要改 WebAudio 后端的预排深度，crates.io 版本改不了，
 # 仓库里放一份副本（vendor/cpal），编译前铺进 submodule。
-# 旧目录整体移到临时区而不是 rm（保留现场，避免误删）。
 if [[ -d "$HERE/../vendor/cpal" ]]; then
-  if [[ -d "$SUB/vendor/cpal" ]]; then
-    stale="$SUB/vendor/cpal.$(date +%s).old"
-    mv "$SUB/vendor/cpal" "$stale"
-    echo "stale vendor/cpal -> $stale"
-  fi
+  rm -rf "$SUB/vendor/cpal"
   cp -R "$HERE/../vendor/cpal" "$SUB/vendor/cpal"
 fi
 
 echo "[build] profile=$PROFILE"
-cargo build "${CARGO_FLAGS[@]}" --target wasm32-unknown-unknown \
+cargo build "${CARGO_FLAGS[@]}" --no-default-features --features device-audio \
+  --target wasm32-unknown-unknown \
   --manifest-path "$SUB/Cargo.toml" -p pal-vm
 
 WASM="$SUB/target/wasm32-unknown-unknown/$PROFILE/pal_vm.wasm"
@@ -71,4 +67,22 @@ fi
 
 "$BINDGEN" --target web --out-dir "$OUT" "${BINDGEN_FLAGS[@]}" "$WASM"
 
-echo "[build] wasm: $(wc -c < "$OUT/pal_vm_bg.wasm" | tr -d ' ') 字节 → $OUT/pal_vm_bg.wasm ($PROFILE)"
+RAW_BYTES=$(wc -c < "$OUT/pal_vm_bg.wasm" | tr -d ' ')
+echo "[build] wasm (bindgen): $RAW_BYTES 字节 → $OUT/pal_vm_bg.wasm ($PROFILE)"
+
+if [[ "$PROFILE" == "release" ]] && command -v wasm-opt >/dev/null 2>&1; then
+  TMP_OPT="$OUT/pal_vm_bg.opt.wasm"
+  wasm-opt -Os --strip-debug --strip-producers --enable-bulk-memory \
+    --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+    "$OUT/pal_vm_bg.wasm" -o "$TMP_OPT"
+  mv "$TMP_OPT" "$OUT/pal_vm_bg.wasm"
+  OPT_BYTES=$(wc -c < "$OUT/pal_vm_bg.wasm" | tr -d ' ')
+  echo "[build] wasm (wasm-opt): $OPT_BYTES 字节"
+fi
+
+if [[ "$PROFILE" == "release" ]] && command -v brotli >/dev/null 2>&1; then
+  brotli -q 11 -f -o "$OUT/pal_vm_bg.wasm.br" "$OUT/pal_vm_bg.wasm"
+  brotli -q 11 -f -o "$OUT/pal_vm.js.br" "$OUT/pal_vm.js"
+  BR_BYTES=$(wc -c < "$OUT/pal_vm_bg.wasm.br" | tr -d ' ')
+  echo "[build] wasm (brotli):   $BR_BYTES 字节 → $OUT/pal_vm_bg.wasm.br"
+fi
