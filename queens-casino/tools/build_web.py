@@ -37,6 +37,14 @@ DEFAULT_CACHE_DIR = ROOT_DIR / "raw" / "compress_cache"
 SLOT_FILENAME_RE = re.compile(r"^(?:auto)?save[1-3]\.json$")
 
 SKIP_FILENAMES = {"desktop.ini", "Thumbs.db", ".DS_Store"}
+UNUSED_REL_PATHS = {
+    "sounds/bgm/chara5_2.mp3",
+    "sounds/se/scene_208.mp3",
+    "images/queens/ogp.png",
+    "images/queens/etc/senden.png",
+    "images/queens/etc/title_thin.png",
+    "images/queens/backgrounds/title_43.png",
+}
 WEB_FILES = ("shim.js", "shell.js", "shell.css")
 
 CSP_META = (
@@ -122,8 +130,8 @@ def extract_renderer_from_asar(asar_path: Path, dest_dir: Path) -> Path:
     return renderer_out
 
 
-def copy_renderer_tree(src: Path, dst: Path) -> tuple[int, int]:
-    """Copy renderer directory tree to dst while skipping OS junk files."""
+def copy_renderer_tree(src: Path, dst: Path, prune_unused: bool = True) -> tuple[int, int]:
+    """Copy renderer directory tree to dst while skipping OS junk and unreferenced files."""
     if not src.is_dir():
         raise FileNotFoundError(f"Renderer source directory not found: {src}")
     if dst.exists():
@@ -139,6 +147,10 @@ def copy_renderer_tree(src: Path, dst: Path) -> tuple[int, int]:
         target_root.mkdir(parents=True, exist_ok=True)
         for fn in sorted(files):
             if fn in SKIP_FILENAMES:
+                skipped += 1
+                continue
+            rel_posix = (rel_root / fn).as_posix()
+            if prune_unused and rel_posix in UNUSED_REL_PATHS:
                 skipped += 1
                 continue
             shutil.copy2(Path(root) / fn, target_root / fn)
@@ -439,25 +451,94 @@ def _recompress_one_mp3(args: tuple[str, str, str, int, int | None]) -> tuple[in
     return orig_size, orig_size, False, cached
 
 
+def _recompress_one_bgm_m4a(args: tuple[str, str, str, str, str]) -> tuple[str, int, int, bool]:
+    ffmpeg, mp3_str, cache_dir_str, codec, bitrate = args
+    mp3_path = Path(mp3_str)
+    m4a_path = mp3_path.with_suffix(".m4a")
+    raw = mp3_path.read_bytes()
+    orig_size = len(raw)
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    cache_path = Path(cache_dir_str) / f"{digest}_{codec}_{bitrate}.m4a"
+
+    cached = False
+    if cache_path.is_file() and cache_path.stat().st_size > 0:
+        out_bytes = cache_path.read_bytes()
+        cached = True
+    else:
+        tmp_out = cache_path.with_suffix(f".tmp.{os.getpid()}.m4a")
+        cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(mp3_path), "-vn", "-c:a", codec, "-b:a", bitrate,
+            "-movflags", "+faststart", str(tmp_out),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            if tmp_out.exists():
+                tmp_out.unlink()
+            raise RuntimeError(f"ffmpeg {codec} failed for {mp3_path.name}: {res.stderr.strip()}")
+        out_bytes = tmp_out.read_bytes()
+        tmp_out.replace(cache_path)
+
+    m4a_path.write_bytes(out_bytes)
+    mp3_path.unlink()
+    return mp3_path.stem, orig_size, len(out_bytes), cached
+
+
+def _has_aac_at(ffmpeg: str) -> bool:
+    res = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True)
+    return "aac_at" in res.stdout
+
+
 def compress_audio_mp3(
-    ffmpeg: str, dist_dir: Path, cache_dir: Path, bgm_q: int, se_q: int, jobs: int
+    ffmpeg: str, dist_dir: Path, cache_dir: Path, bgm_q: int, se_q: int, jobs: int,
+    bgm_codec: str = "m4a", bgm_bitrate: str = "48k",
 ) -> dict:
-    """Recompress BGM and SE MP3s with ffmpeg (keep whichever is smaller)."""
+    """Recompress BGM (to AAC M4A or MP3) and SE MP3s with ffmpeg."""
     audio_cache = cache_dir / "audio"
     audio_cache.mkdir(parents=True, exist_ok=True)
-    tasks: list[tuple[str, str, str, int, int | None]] = []
-    for p in sorted((dist_dir / "sounds" / "bgm").glob("*.mp3")):
-        tasks.append((ffmpeg, str(p), str(audio_cache), bgm_q, None))
-    for p in sorted((dist_dir / "sounds" / "se").glob("*.mp3")):
-        tasks.append((ffmpeg, str(p), str(audio_cache), se_q, 22050))
 
     orig_bytes = 0
     new_bytes = 0
     replaced = 0
     cache_hits = 0
-    print(f"[audio] Recompressing {len(tasks)} MP3s (bgm q={bgm_q}, se q={se_q} @22050Hz)...", flush=True)
+    bgm_stems: set[str] = set()
+
+    bgm_files = sorted((dist_dir / "sounds" / "bgm").glob("*.mp3"))
+    se_files = sorted((dist_dir / "sounds" / "se").glob("*.mp3"))
+
+    if bgm_codec == "m4a":
+        enc = "aac_at" if _has_aac_at(ffmpeg) else "aac"
+        print(f"[audio] Encoding {len(bgm_files)} BGM -> M4A ({enc} {bgm_bitrate}) + {len(se_files)} SE MP3 (q={se_q} @22050Hz)...", flush=True)
+        bgm_tasks = [(ffmpeg, str(p), str(audio_cache), enc, bgm_bitrate) for p in bgm_files]
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for stem, old_sz, new_sz, was_cached in pool.map(_recompress_one_bgm_m4a, bgm_tasks):
+                bgm_stems.add(stem)
+                orig_bytes += old_sz
+                new_bytes += new_sz
+                replaced += 1
+                if was_cached:
+                    cache_hits += 1
+        # Patch sounds.bgm manifest entries in JS bundle from type: "mp3" -> type: "m4a"
+        for js_path in sorted((dist_dir / "assets").glob("index-*.js")):
+            js_text = js_path.read_text(encoding="utf-8")
+            m = re.search(r"(bgm\s*:\s*\{)(.*?)(\}\s*\})", js_text, re.DOTALL)
+            if not m:
+                raise RuntimeError(f"Could not find sounds.bgm block in {js_path.name}")
+            bgm_block = m.group(2)
+            bgm_block_new, n_bgm = re.subn(r'(type\s*:\s*)"mp3"', r'\1"m4a"', bgm_block)
+            if n_bgm == 0:
+                raise RuntimeError(f"No bgm mp3 entries patched in {js_path.name}")
+            js_text = js_text[: m.start(2)] + bgm_block_new + js_text[m.end(2) :]
+            js_path.write_text(js_text, encoding="utf-8")
+        se_tasks = [(ffmpeg, str(p), str(audio_cache), se_q, 22050) for p in se_files]
+    else:
+        print(f"[audio] Recompressing {len(bgm_files)+len(se_files)} MP3s (bgm q={bgm_q}, se q={se_q} @22050Hz)...", flush=True)
+        se_tasks = [(ffmpeg, str(p), str(audio_cache), bgm_q, None) for p in bgm_files] + [
+            (ffmpeg, str(p), str(audio_cache), se_q, 22050) for p in se_files
+        ]
+
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for old_sz, new_sz, did_replace, was_cached in pool.map(_recompress_one_mp3, tasks):
+        for old_sz, new_sz, did_replace, was_cached in pool.map(_recompress_one_mp3, se_tasks):
             orig_bytes += old_sz
             new_bytes += new_sz
             if did_replace:
@@ -465,11 +546,12 @@ def compress_audio_mp3(
             if was_cached:
                 cache_hits += 1
     return {
-        "total": len(tasks),
+        "total": len(bgm_files) + len(se_files),
         "replaced": replaced,
         "orig_bytes": orig_bytes,
         "new_bytes": new_bytes,
         "cache_hits": cache_hits,
+        "bgm_codec": bgm_codec,
     }
 
 
@@ -498,6 +580,7 @@ def subset_fonts(dist_dir: Path, cache_dir: Path) -> dict:
         dist_dir / "fonts" / "SourceHanSansSC-Regular.otf",
         dist_dir / "fonts" / "SourceHanSansTC-Regular.otf",
         dist_dir / "fonts" / "MPLUSRounded1c-Light.ttf",
+        dist_dir / "fonts" / "SourceSerif4-Italic-VariableFont_opsz,wght.ttf",
     ]
     orig_bytes = 0
     new_bytes = 0
@@ -980,10 +1063,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="AVIF encoder speed 0..10 (default: 4, aligned with softpal; 0=max compression)",
     )
     p.add_argument(
+        "--bgm-codec",
+        choices=("m4a", "mp3"),
+        default="m4a",
+        help="BGM compression format (default: m4a AAC 48k; mp3 keeps MP3)",
+    )
+    p.add_argument(
+        "--bgm-bitrate",
+        type=str,
+        default="48k",
+        help="Target bitrate for M4A BGM encoding (default: 48k)",
+    )
+    p.add_argument(
         "--bgm-q",
         type=int,
         default=6,
-        help="ffmpeg libmp3lame -q:a for BGM MP3 recompression (default: 6)",
+        help="ffmpeg libmp3lame -q:a for BGM MP3 recompression when --bgm-codec mp3 (default: 6)",
     )
     p.add_argument(
         "--se-q",
@@ -1041,7 +1136,10 @@ def main(argv: list[str] | None = None) -> int:
             avif_info = compress_images_to_avif(
                 dist_dir, cache_dir, args.avif_quality, args.avif_alpha_quality, args.avif_speed, args.jobs
             )
-            mp3_info = compress_audio_mp3(ffmpeg, dist_dir, cache_dir, args.bgm_q, args.se_q, args.jobs)
+            mp3_info = compress_audio_mp3(
+                ffmpeg, dist_dir, cache_dir, args.bgm_q, args.se_q, args.jobs,
+                bgm_codec=args.bgm_codec, bgm_bitrate=args.bgm_bitrate,
+            )
             font_info = subset_fonts(dist_dir, cache_dir)
             br_info = precompress_brotli(dist_dir)
 

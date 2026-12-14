@@ -1,35 +1,65 @@
 #!/usr/bin/env python3
-"""Pack Queens Casino dist/ into a single Range-fetchable archive `queen.xip`
-plus a minimal `index.html` + `sw.js` Service Worker loader (zero base64 bloat).
+"""Pack Queens Casino into a single ultra-compact Range-fetchable `queen.xip`
+archive (format QPK2) + minimal `index.html` & `sw.js` Service Worker loader.
 
-Binary layout of `queen.xip` (format QPK1):
-  Bytes 0..4   : b"QPK1"
-  Bytes 4..8   : uint32 LE — byte length of UTF-8 JSON index
+Compression pipeline (100% browser-native, zero WASM):
+  1. Multi-base AVFP rectangular-patch diffing (aligned with softpal's avfp_convert.py)
+     for all character sprite & CG series directly from lossless raw PNGs:
+     - Exact pixel-identical frames -> 0-byte alias to base
+     - Small-area diff frames (<= 45% area) -> tiny (x,y,w,h) AVIF patch (method=3)
+     - Standalone/base frames -> full AVIF at --avif-quality / --avif-alpha-quality
+  2. Brotli -q 11 compression (method=2) for JS, CSS, fonts, and compressible files,
+     decoded natively in sw.js via `DecompressionStream('brotli')`.
+  3. Brotli -q 11 compressed QPK2 JSON index.
+  4. Exact-content SHA-256 deduplication (identical payloads share one byte range).
+
+Binary layout of `queen.xip` (format QPK2):
+  Bytes 0..4   : b"QPK2"
+  Bytes 4..8   : uint32 LE — byte length of Brotli-11 compressed UTF-8 JSON index
   Bytes 8..12  : uint32 LE — entry count
-  Bytes 12..16 : uint32 LE — reserved (0)
-  Bytes 16..16+index_len : UTF-8 JSON:
-      {"v": 1, "files": {"rel/path": [offset, length, mime], ...}}
-  Bytes 16+index_len..EOF : concatenated raw file payloads (zero bloat)
+  Bytes 12..16 : uint32 LE — flags (bit 0 = 1 => Brotli index)
+  Bytes 16..16+idx_len : Brotli-11 JSON:
+      {"v": 2, "files": {
+         "rel/path": [offset, length, mime, method]                     # method 0=raw, 2=brotli
+         "rel/path": [offset, length, "image/avif", 3, basePath, x,y,w,h] # method 3=AVFP patch
+      }}
+  Bytes 16+idx_len..EOF : deduplicated raw/compressed payloads
 
 Usage:
-    python3 tools/pack_xip.py [--dist dist] [--out dist-pak] [--name queen.xip]
+    python3 tools/pack_xip.py [--dist dist] [--raw raw/app_unpacked/out/renderer]
+                              [--out dist-pak] [--name queen.xip]
+                              [--avif-quality 45] [--avif-alpha-quality 70] [--avif-speed 4]
 """
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
+import io
 import json
 import os
+import re
+import shutil
 import struct
+import subprocess
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DIST = ROOT_DIR / "dist"
+DEFAULT_RAW = ROOT_DIR / "raw" / "app_unpacked" / "out" / "renderer"
+DEFAULT_CACHE = ROOT_DIR / "raw" / "compress_cache"
 DEFAULT_OUT = ROOT_DIR / "dist-pak"
 DEFAULT_NAME = "queen.xip"
 
-MAGIC = b"QPK1"
+MAGIC = b"QPK2"
 HEADER_SIZE = 16
+METHOD_RAW = 0
+METHOD_BROTLI = 2
+METHOD_AVFP = 3
+
+SKIP_FILENAMES = {".DS_Store", "desktop.ini", "Thumbs.db"}
 
 MIME_MAP: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -46,6 +76,7 @@ MIME_MAP: dict[str, str] = {
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
     ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
     ".wav": "audio/wav",
     ".ogg": "audio/ogg",
     ".otf": "font/otf",
@@ -54,15 +85,24 @@ MIME_MAP: dict[str, str] = {
     ".woff2": "font/woff2",
 }
 
-SW_JS_TEMPLATE = r"""/* Queens Casino QPK1 (.xip) Range-streaming Service Worker */
+BROTLI_ELIGIBLE_EXTS = {".js", ".mjs", ".css", ".html", ".json", ".svg", ".otf", ".ttf", ".wav", ".txt"}
+
+SW_JS_TEMPLATE = r"""/* Queens Casino QPK2 (.xip) Range + Brotli + AVFP Service Worker */
 'use strict';
 
 const DEFAULT_PAK = __PAK_NAME_JSON__;
-const MAGIC = 'QPK1';
+const MAGIC = 'QPK2';
+const METHOD_RAW = 0;
+const METHOD_BROTLI = 2;
+const METHOD_AVFP = 3;
 
 let pakUrl = new URL(DEFAULT_PAK, self.registration.scope).href;
 let indexPromise = null;
 let indexMap = null;
+
+// Small LRU cache of decoded AVFP base ImageBitmaps (so 41 expressions share 1 decoded base)
+const BASE_LRU_MAX = 12;
+const baseBitmapCache = new Map();
 
 function readUint32LE(view, offset) {
   return view.getUint32(offset, true);
@@ -83,6 +123,15 @@ async function fetchRange(url, start, end) {
   return buf;
 }
 
+async function gunzipOrBrotli(buf, algo) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error(`Browser lacks DecompressionStream('${algo}')`);
+  }
+  const ds = new DecompressionStream(algo);
+  const stream = new Response(buf).body.pipeThrough(ds);
+  return await new Response(stream).arrayBuffer();
+}
+
 async function ensureIndex() {
   if (indexMap) return indexMap;
   if (!indexPromise) {
@@ -95,7 +144,11 @@ async function ensureIndex() {
       }
       const view = new DataView(hdrBuf);
       const indexLen = readUint32LE(view, 4);
-      const idxBuf = await fetchRange(pakUrl, 16, 16 + indexLen - 1);
+      const flags = readUint32LE(view, 12);
+      let idxBuf = await fetchRange(pakUrl, 16, 16 + indexLen - 1);
+      if (flags & 1) {
+        idxBuf = await gunzipOrBrotli(idxBuf, 'brotli');
+      }
       const parsed = JSON.parse(new TextDecoder('utf-8').decode(idxBuf));
       indexMap = parsed.files || {};
       return indexMap;
@@ -107,7 +160,62 @@ async function ensureIndex() {
   return indexPromise;
 }
 
-self.addEventListener('install', (event) => {
+async function getBaseBitmap(files, basePath) {
+  if (baseBitmapCache.has(basePath)) {
+    const bmp = baseBitmapCache.get(basePath);
+    baseBitmapCache.delete(basePath);
+    baseBitmapCache.set(basePath, bmp);
+    return bmp;
+  }
+  const entry = files[basePath];
+  if (!entry) {
+    throw new Error(`AVFP base missing: ${basePath}`);
+  }
+  const [offset, length, mime] = entry;
+  const buf = await fetchRange(pakUrl, offset, offset + length - 1);
+  const bmp = await createImageBitmap(new Blob([buf], { type: mime || 'image/avif' }));
+  if (baseBitmapCache.size >= BASE_LRU_MAX) {
+    const oldestKey = baseBitmapCache.keys().next().value;
+    const oldestBmp = baseBitmapCache.get(oldestKey);
+    baseBitmapCache.delete(oldestKey);
+    if (oldestBmp && typeof oldestBmp.close === 'function') {
+      try { oldestBmp.close(); } catch (_) {}
+    }
+  }
+  baseBitmapCache.set(basePath, bmp);
+  return bmp;
+}
+
+async function compositeAvfp(files, entry) {
+  const [offset, length, _mime, _method, basePath, x, y, w, h] = entry;
+  const [baseBmp, patchBuf] = await Promise.all([
+    getBaseBitmap(files, basePath),
+    fetchRange(pakUrl, offset, offset + length - 1),
+  ]);
+  const patchBmp = await createImageBitmap(new Blob([patchBuf], { type: 'image/avif' }));
+  try {
+    const canvas = new OffscreenCanvas(baseBmp.width, baseBmp.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(baseBmp, 0, 0);
+    ctx.clearRect(x, y, w, h);
+    ctx.drawImage(patchBmp, x, y, w, h);
+    const blob = await canvas.convertToBlob({ type: 'image/webp', quality: 0.96 });
+    return new Response(blob, {
+      status: 200,
+      headers: {
+        'Content-Type': blob.type || 'image/webp',
+        'Content-Length': String(blob.size),
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+  } finally {
+    if (typeof patchBmp.close === 'function') {
+      try { patchBmp.close(); } catch (_) {}
+    }
+  }
+}
+
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
@@ -124,6 +232,7 @@ self.addEventListener('message', (event) => {
       pakUrl = resolved;
       indexMap = null;
       indexPromise = null;
+      baseBitmapCache.clear();
     }
     if (event.ports && event.ports[0]) {
       ensureIndex()
@@ -159,17 +268,28 @@ self.addEventListener('fetch', (event) => {
       if (!entry) {
         return fetch(req);
       }
+      const method = entry[3] || METHOD_RAW;
+      if (method === METHOD_AVFP) {
+        if (req.method === 'HEAD') {
+          return new Response(null, { status: 200, headers: { 'Content-Type': 'image/webp' } });
+        }
+        return await compositeAvfp(files, entry);
+      }
       const [offset, length, mime] = entry;
-      const body = req.method === 'HEAD' ? null : await fetchRange(pakUrl, offset, offset + length - 1);
+      let body = null;
+      if (req.method !== 'HEAD') {
+        const rawBuf = await fetchRange(pakUrl, offset, offset + length - 1);
+        body = method === METHOD_BROTLI ? await gunzipOrBrotli(rawBuf, 'brotli') : rawBuf;
+      }
       const isImmutable = /^(assets|images|scenes|sounds|fonts)\//.test(rel);
-      return new Response(body, {
-        status: 200,
-        headers: {
-          'Content-Type': mime || 'application/octet-stream',
-          'Content-Length': String(length),
-          'Cache-Control': isImmutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-        },
-      });
+      const headers = {
+        'Content-Type': mime || 'application/octet-stream',
+        'Cache-Control': isImmutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+      };
+      if (body) {
+        headers['Content-Length'] = String(body.byteLength);
+      }
+      return new Response(body, { status: 200, headers });
     })()
   );
 });
@@ -214,6 +334,12 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
           showError('当前环境不支持 Service Worker（请通过 https:// 或 http://localhost 访问）。');
           return;
         }
+        try {
+          new DecompressionStream('brotli');
+        } catch (_) {
+          showError('当前浏览器不支持原生 DecompressionStream("brotli")（建议使用 Firefox / Zen 等支持 Brotli 流的浏览器）。');
+          return;
+        }
 
         function sendSW(worker, msg) {
           return new Promise((resolve, reject) => {
@@ -255,7 +381,6 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
           if (!navigator.serviceWorker.controller) {
             await new Promise((resolve) => {
               navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
-              if (reg.active) reg.active.postMessage({ type: 'CLAIM' });
               setTimeout(resolve, 1500);
             });
           }
@@ -299,10 +424,164 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
 """
 
 
-def pack_xip(dist_dir: Path, out_dir: Path, pak_name: str) -> dict:
+def find_brotli() -> str:
+    for cand in (shutil.which("brotli"), "/usr/local/bin/brotli", "/opt/homebrew/bin/brotli", "/usr/bin/brotli"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError("brotli CLI not found")
+
+
+def brotli_compress_bytes(brotli_bin: str, data: bytes) -> bytes:
+    res = subprocess.run([brotli_bin, "-q", "11", "-c"], input=data, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"brotli failed: {res.stderr.decode('utf-8', 'replace')}")
+    return res.stdout
+
+
+def _encode_avif_pil(im, quality: int, alpha_quality: int, speed: int) -> bytes:
+    has_alpha = im.mode in ("RGBA", "LA") or ("transparency" in im.info)
+    if has_alpha:
+        rgba = im.convert("RGBA")
+        has_alpha = rgba.getchannel("A").getextrema()[0] < 255
+        im = rgba if has_alpha else rgba.convert("RGB")
+    else:
+        im = im.convert("RGB")
+    buf = io.BytesIO()
+    if has_alpha:
+        im.save(buf, "AVIF", quality=quality, alpha_quality=alpha_quality, speed=speed)
+    else:
+        im.save(buf, "AVIF", quality=quality, speed=speed)
+    return buf.getvalue()
+
+
+def _process_series_group(args: tuple) -> list[dict]:
+    """Worker process: compute multi-base AVFP patches for one image series group."""
+    import numpy as np
+    from PIL import Image
+
+    sub, grp, items, cache_dir_str, quality, alpha_quality, speed, max_patch_ratio = args
+    cache_dir = Path(cache_dir_str)
+    avif_cache = cache_dir / "avif"
+    avfp_cache = cache_dir / "avfp"
+    avif_cache.mkdir(parents=True, exist_ok=True)
+    avfp_cache.mkdir(parents=True, exist_ok=True)
+
+    def encode_full_cached(png_path: Path) -> bytes:
+        raw = png_path.read_bytes()
+        h = hashlib.sha256(raw).hexdigest()[:16]
+        cp = avif_cache / f"{h}_q{quality}_aq{alpha_quality}_s{speed}.avif"
+        if cp.is_file() and cp.stat().st_size > 0:
+            return cp.read_bytes()
+        im = Image.open(png_path)
+        im.load()
+        out = _encode_avif_pil(im, quality, alpha_quality, speed)
+        tmp = cp.with_suffix(f".tmp.{os.getpid()}.avif")
+        tmp.write_bytes(out)
+        tmp.replace(cp)
+        return out
+
+    def encode_patch_cached(base_h: str, cur_h: str, crop_im, rect: tuple[int, int, int, int]) -> bytes:
+        x, y, w, h = rect
+        cp = avfp_cache / f"{base_h}_{cur_h}_{x}_{y}_{w}_{h}_q{quality}_aq{alpha_quality}_s{speed}.avif"
+        if cp.is_file() and cp.stat().st_size > 0:
+            return cp.read_bytes()
+        out = _encode_avif_pil(crop_im, quality, alpha_quality, speed)
+        tmp = cp.with_suffix(f".tmp.{os.getpid()}.avif")
+        tmp.write_bytes(out)
+        tmp.replace(cp)
+        return out
+
+    bases: list[tuple[str, str, np.ndarray]] = []  # (rel_avif, sha16, rgba_arr)
+    results: list[dict] = []
+
+    for _frame_idx, png_str, rel_avif in items:
+        png_path = Path(png_str)
+        cur_raw = png_path.read_bytes()
+        cur_h = hashlib.sha256(cur_raw).hexdigest()[:16]
+        im = Image.open(png_path)
+        im.load()
+        arr = np.array(im.convert("RGBA"))
+
+        best_base = None
+        best_ratio = 1.0
+        best_rect = None
+        for b_rel, b_h, b_arr in bases:
+            if b_arr.shape != arr.shape:
+                continue
+            ys, xs = np.where(np.any(arr != b_arr, axis=2))
+            if len(ys) == 0:
+                best_base = (b_rel, b_h)
+                best_ratio = 0.0
+                best_rect = (0, 0, 0, 0)
+                break
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            ratio = ((y1 - y0) * (x1 - x0)) / (arr.shape[0] * arr.shape[1])
+            if ratio < best_ratio:
+                best_ratio = ratio
+                best_base = (b_rel, b_h)
+                best_rect = (x0, y0, x1 - x0, y1 - y0)
+
+        if best_base is not None and best_ratio == 0.0:
+            results.append({"rel": rel_avif, "kind": "alias", "base": best_base[0]})
+            continue
+
+        if best_base is not None and best_ratio <= max_patch_ratio and best_rect is not None:
+            x, y, w, h = best_rect
+            crop = Image.fromarray(arr[y : y + h, x : x + w], "RGBA")
+            patch_bytes = encode_patch_cached(best_base[1], cur_h, crop, best_rect)
+            results.append({
+                "rel": rel_avif,
+                "kind": "avfp",
+                "base": best_base[0],
+                "rect": best_rect,
+                "data": patch_bytes,
+            })
+            continue
+
+        # Become a new base frame
+        full_bytes = encode_full_cached(png_path)
+        bases.append((rel_avif, cur_h, arr))
+        results.append({"rel": rel_avif, "kind": "full", "data": full_bytes})
+
+    return results
+
+
+def _encode_standalone_avif(args: tuple[str, str, str, int, int, int]) -> tuple[str, bytes]:
+    from PIL import Image
+
+    rel_avif, png_str, avif_cache_str, quality, alpha_quality, speed = args
+    png_path = Path(png_str)
+    raw = png_path.read_bytes()
+    h = hashlib.sha256(raw).hexdigest()[:16]
+    cp = Path(avif_cache_str) / f"{h}_q{quality}_aq{alpha_quality}_s{speed}.avif"
+    if cp.is_file() and cp.stat().st_size > 0:
+        return rel_avif, cp.read_bytes()
+    im = Image.open(png_path)
+    im.load()
+    out = _encode_avif_pil(im, quality, alpha_quality, speed)
+    tmp = cp.with_suffix(f".tmp.{os.getpid()}.avif")
+    tmp.write_bytes(out)
+    tmp.replace(cp)
+    return rel_avif, out
+
+
+def pack_xip(
+    dist_dir: Path,
+    raw_dir: Path | None,
+    cache_dir: Path,
+    out_dir: Path,
+    pak_name: str,
+    avif_quality: int,
+    avif_alpha_quality: int,
+    avif_speed: int,
+    max_patch_ratio: float,
+    jobs: int,
+) -> dict:
     if not dist_dir.is_dir() or not (dist_dir / "index.html").is_file():
         raise FileNotFoundError(f"Invalid dist directory (missing index.html): {dist_dir}")
 
+    brotli_bin = find_brotli()
     js_files = sorted((dist_dir / "assets").glob("index-*.js"))
     css_files = sorted((dist_dir / "assets").glob("index-*.css"))
     if len(js_files) != 1 or len(css_files) != 1:
@@ -312,58 +591,195 @@ def pack_xip(dist_dir: Path, out_dir: Path, pak_name: str) -> dict:
     css_rel = "./" + css_files[0].relative_to(dist_dir).as_posix()
     has_pinned = (dist_dir / "web" / "pinned_save.js").is_file()
 
-    # Collect all files except index.html and .br sidecars
-    entries: list[tuple[str, Path, int, str]] = []
+    # Collect all active files from dist/ (skip .br, index.html, junk)
+    dist_files: dict[str, Path] = {}
     for root, dirs, files in os.walk(dist_dir):
         dirs.sort()
         for fn in sorted(files):
-            if fn.endswith(".br"):
+            if fn in SKIP_FILENAMES or fn.endswith(".br"):
                 continue
             p = Path(root) / fn
             rel = p.relative_to(dist_dir).as_posix()
             if rel == "index.html":
                 continue
-            ext = p.suffix.lower()
-            mime = MIME_MAP.get(ext, "application/octet-stream")
-            entries.append((rel, p, p.stat().st_size, mime))
+            dist_files[rel] = p
 
-    # Two-pass offset computation: first compute exact index JSON byte length
-    # Use placeholder offsets of max width, then converge (takes 2 iterations)
+    # Build AVFP + re-encoded AVIF map from lossless raw PNGs if raw_dir exists
+    image_overrides: dict[str, dict] = {}
+    avfp_count = 0
+    alias_count = 0
+    base_count = 0
+    standalone_count = 0
+
+    if raw_dir and raw_dir.is_dir():
+        series_groups: dict[tuple[str, str], list[tuple[int, str, str]]] = collections.defaultdict(list)
+        standalone_tasks: list[tuple[str, str, str, int, int, int]] = []
+        avif_cache = cache_dir / "avif"
+        avif_cache.mkdir(parents=True, exist_ok=True)
+
+        for rel, dist_p in sorted(dist_files.items()):
+            if not rel.endswith(".avif"):
+                continue
+            raw_png = raw_dir / Path(rel).with_suffix(".png")
+            if not raw_png.is_file():
+                continue
+            m_sc = re.match(r"^scenes/(scene\d+|characterh\d+|characters\d+)_(\d+)\.avif$", rel)
+            m_ch = re.match(r"^images/queens/characters/(character\d+)_(\d+)\.avif$", rel)
+            if m_sc:
+                series_groups[("scenes", m_sc.group(1))].append((int(m_sc.group(2)), str(raw_png), rel))
+            elif m_ch:
+                series_groups[("images/queens/characters", m_ch.group(1))].append((int(m_ch.group(2)), str(raw_png), rel))
+            else:
+                standalone_tasks.append((rel, str(raw_png), str(avif_cache), avif_quality, avif_alpha_quality, avif_speed))
+
+        group_tasks = []
+        for (sub, grp), items in sorted(series_groups.items()):
+            items.sort(key=lambda x: x[0])
+            group_tasks.append((sub, grp, items, str(cache_dir), avif_quality, avif_alpha_quality, avif_speed, max_patch_ratio))
+
+        print(f"[avfp] Processing {len(group_tasks)} series groups + {len(standalone_tasks)} standalone images (q={avif_quality}, aq={avif_alpha_quality}, speed={avif_speed}, jobs={jobs})...", flush=True)
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            done_g = 0
+            for res_list in pool.map(_process_series_group, group_tasks):
+                for item in res_list:
+                    image_overrides[item["rel"]] = item
+                    if item["kind"] == "avfp":
+                        avfp_count += 1
+                    elif item["kind"] == "alias":
+                        alias_count += 1
+                    else:
+                        base_count += 1
+                done_g += 1
+                if done_g % 10 == 0 or done_g == len(group_tasks):
+                    print(f"[avfp] groups {done_g}/{len(group_tasks)} (bases={base_count}, patches={avfp_count}, aliases={alias_count})", flush=True)
+
+            for rel_avif, avif_bytes in pool.map(_encode_standalone_avif, standalone_tasks, chunksize=4):
+                image_overrides[rel_avif] = {"rel": rel_avif, "kind": "full", "data": avif_bytes}
+                standalone_count += 1
+
+    # Assemble deduplicated blob table and metadata
+    # Each blob is stored once keyed by sha256(payload_bytes)
+    blob_list: list[bytes] = []
+    blob_id_by_sha: dict[str, int] = {}
+    entries_meta: list[tuple[str, str, int, int, tuple | None]] = []
+    # tuple: (rel, mime, method, blob_id, avfp_extra=(basePath, x, y, w, h) | None)
+    aliases: list[tuple[str, str]] = []
+
+    br_saved = 0
+    br_count = 0
+    dedup_saved = 0
+    dedup_count = 0
+
+    def intern_blob(payload: bytes) -> int:
+        nonlocal dedup_saved, dedup_count
+        h = hashlib.sha256(payload).hexdigest()
+        if h in blob_id_by_sha:
+            dedup_saved += len(payload)
+            dedup_count += 1
+            return blob_id_by_sha[h]
+        bid = len(blob_list)
+        blob_list.append(payload)
+        blob_id_by_sha[h] = bid
+        return bid
+
+    for rel in sorted(dist_files.keys()):
+        p = dist_files[rel]
+        ext = p.suffix.lower()
+        mime = MIME_MAP.get(ext, "application/octet-stream")
+
+        if rel in image_overrides:
+            ov = image_overrides[rel]
+            if ov["kind"] == "alias":
+                aliases.append((rel, ov["base"]))
+                continue
+            elif ov["kind"] == "avfp":
+                bid = intern_blob(ov["data"])
+                x, y, w, h = ov["rect"]
+                entries_meta.append((rel, "image/avif", METHOD_AVFP, bid, (ov["base"], x, y, w, h)))
+                continue
+            else:
+                bid = intern_blob(ov["data"])
+                entries_meta.append((rel, "image/avif", METHOD_RAW, bid, None))
+                continue
+
+        raw_bytes = p.read_bytes()
+        method = METHOD_RAW
+        payload = raw_bytes
+        if ext in BROTLI_ELIGIBLE_EXTS and len(raw_bytes) >= 256:
+            br_bytes = brotli_compress_bytes(brotli_bin, raw_bytes)
+            if len(br_bytes) < len(raw_bytes) * 0.98:
+                br_saved += len(raw_bytes) - len(br_bytes)
+                br_count += 1
+                method = METHOD_BROTLI
+                payload = br_bytes
+        bid = intern_blob(payload)
+        entries_meta.append((rel, mime, method, bid, None))
+
+    # Resolve pixel-identical aliases to point directly to their base entry
+    meta_by_rel = {e[0]: e for e in entries_meta}
+    for rel, base_rel in aliases:
+        base_entry = meta_by_rel[base_rel]
+        entries_meta.append((rel, base_entry[1], base_entry[2], base_entry[3], base_entry[4]))
+
+    # Compute exact offsets with Brotli-11 compressed JSON index (converges in 2 passes)
+    blob_offsets: list[int] = [0] * len(blob_list)
     data_start = HEADER_SIZE
-    for _ in range(4):
-        files_index: dict[str, list] = {}
+    index_br = b""
+    for _ in range(6):
         cursor = data_start
-        for rel, _p, sz, mime in entries:
-            files_index[rel] = [cursor, sz, mime]
-            cursor += sz
-        index_bytes = json.dumps({"v": 1, "files": files_index}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        next_start = HEADER_SIZE + len(index_bytes)
+        for bid, blob in enumerate(blob_list):
+            blob_offsets[bid] = cursor
+            cursor += len(blob)
+
+        files_index: dict[str, list] = {}
+        for rel, mime, method, bid, avfp_extra in sorted(entries_meta, key=lambda x: x[0]):
+            off = blob_offsets[bid]
+            sz = len(blob_list[bid])
+            if method == METHOD_AVFP and avfp_extra is not None:
+                base_rel, x, y, w, h = avfp_extra
+                files_index[rel] = [off, sz, mime, METHOD_AVFP, base_rel, x, y, w, h]
+            else:
+                files_index[rel] = [off, sz, mime, method]
+
+        idx_json = json.dumps({"v": 2, "files": files_index}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        index_br = brotli_compress_bytes(brotli_bin, idx_json)
+        next_start = HEADER_SIZE + len(index_br)
         if next_start == data_start:
             break
         data_start = next_start
     else:
-        raise RuntimeError("Failed to converge QPK1 index offsets")
+        # Pad 64 bytes if brotli length oscillates by 1-2 bytes across offset digit shifts
+        data_start = HEADER_SIZE + len(index_br) + 64
+        cursor = data_start
+        for bid, blob in enumerate(blob_list):
+            blob_offsets[bid] = cursor
+            cursor += len(blob)
+        files_index = {}
+        for rel, mime, method, bid, avfp_extra in sorted(entries_meta, key=lambda x: x[0]):
+            off = blob_offsets[bid]
+            sz = len(blob_list[bid])
+            if method == METHOD_AVFP and avfp_extra is not None:
+                base_rel, x, y, w, h = avfp_extra
+                files_index[rel] = [off, sz, mime, METHOD_AVFP, base_rel, x, y, w, h]
+            else:
+                files_index[rel] = [off, sz, mime, method]
+        idx_json = json.dumps({"v": 2, "files": files_index}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        index_br = brotli_compress_bytes(brotli_bin, idx_json)
+        assert HEADER_SIZE + len(index_br) <= data_start
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pak_path = out_dir / pak_name
 
-    header = struct.pack("<4sIII", MAGIC, len(index_bytes), len(entries), 0)
+    header = struct.pack("<4sIII", MAGIC, len(index_br), len(entries_meta), 1)
     with pak_path.open("wb") as out:
         out.write(header)
-        out.write(index_bytes)
-        for rel, src_path, sz, _mime in entries:
-            with src_path.open("rb") as inp:
-                written = 0
-                while True:
-                    chunk = inp.read(1 << 20)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    written += len(chunk)
-            if written != sz:
-                raise IOError(f"Size changed while packing {rel}: {written} != {sz}")
+        out.write(index_br)
+        pad = data_start - (HEADER_SIZE + len(index_br))
+        if pad > 0:
+            out.write(b"\x00" * pad)
+        for blob in blob_list:
+            out.write(blob)
 
-    # Write sw.js and index.html
     sw_text = SW_JS_TEMPLATE.replace("__PAK_NAME_JSON__", json.dumps(pak_name))
     (out_dir / "sw.js").write_text(sw_text, encoding="utf-8")
 
@@ -378,25 +794,55 @@ def pack_xip(dist_dir: Path, out_dir: Path, pak_name: str) -> dict:
     return {
         "pak_path": pak_path,
         "pak_bytes": pak_path.stat().st_size,
-        "file_count": len(entries),
-        "index_bytes": len(index_bytes),
+        "file_count": len(entries_meta),
+        "unique_blobs": len(blob_list),
+        "index_br_bytes": len(index_br),
+        "avfp_bases": base_count,
+        "avfp_patches": avfp_count,
+        "avfp_aliases": alias_count,
+        "standalone_avif": standalone_count,
+        "br_count": br_count,
+        "br_saved": br_saved,
+        "dedup_count": dedup_count,
+        "dedup_saved": dedup_saved,
         "has_pinned": has_pinned,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Pack Queens Casino dist/ into single queen.xip archive + SW loader.")
+    ap = argparse.ArgumentParser(description="Pack Queens Casino into ultra-compact QPK2 queen.xip + SW loader.")
     ap.add_argument("--dist", type=Path, default=DEFAULT_DIST)
+    ap.add_argument("--raw", type=Path, default=DEFAULT_RAW, help="Lossless raw renderer dir for AVFP diffing")
+    ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--name", type=str, default=DEFAULT_NAME)
+    ap.add_argument("--avif-quality", type=int, default=45)
+    ap.add_argument("--avif-alpha-quality", type=int, default=70)
+    ap.add_argument("--avif-speed", type=int, default=4)
+    ap.add_argument("--max-patch-ratio", type=float, default=0.45)
+    ap.add_argument("--jobs", type=int, default=min(10, max(1, (os.cpu_count() or 4) - 2)))
     args = ap.parse_args(argv)
 
-    info = pack_xip(args.dist.resolve(), args.out.resolve(), args.name)
-    print("\n=== Queens Casino XIP Pack Summary ===")
-    print(f"Archive : {info['pak_path']} ({info['pak_bytes'] / 1024 / 1024:.2f} MB)")
-    print(f"Entries : {info['file_count']} files (index {info['index_bytes'] / 1024:.1f} KB)")
-    print(f"Pinned  : {'included (web/pinned_save.js)' if info['has_pinned'] else 'none'}")
-    print(f"Loader  : {args.out.resolve() / 'index.html'} + sw.js")
+    info = pack_xip(
+        args.dist.resolve(),
+        args.raw.resolve() if args.raw and args.raw.exists() else None,
+        args.cache_dir.resolve(),
+        args.out.resolve(),
+        args.name,
+        args.avif_quality,
+        args.avif_alpha_quality,
+        args.avif_speed,
+        args.max_patch_ratio,
+        args.jobs,
+    )
+    print("\n=== Queens Casino QPK2 (.xip) Pack Summary ===")
+    print(f"Archive      : {info['pak_path']} ({info['pak_bytes'] / 1024 / 1024:.2f} MB)")
+    print(f"Entries      : {info['file_count']} files -> {info['unique_blobs']} unique blobs (index.br {info['index_br_bytes'] / 1024:.1f} KB)")
+    print(f"AVFP series  : {info['avfp_bases']} bases, {info['avfp_patches']} patches, {info['avfp_aliases']} exact aliases; {info['standalone_avif']} standalone AVIFs")
+    print(f"Brotli -q 11 : {info['br_count']} files (saved {info['br_saved'] / 1024 / 1024:.2f} MB)")
+    print(f"Deduplicated : {info['dedup_count']} duplicate refs (saved {info['dedup_saved'] / 1024:.1f} KB)")
+    print(f"Pinned save  : {'included (web/pinned_save.js)' if info['has_pinned'] else 'none'}")
+    print(f"Loader       : {args.out.resolve() / 'index.html'} + sw.js")
     return 0
 
 
