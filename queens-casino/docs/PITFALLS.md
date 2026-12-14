@@ -82,7 +82,8 @@
   2. Firefox 在 Vue 切换 `<img src>` 时会释放旧 `character*_1.avif` 解码位图，鼠标移出切回时在主线程 `ViewManagerFlush` (`Image Paint`) 同步重解 `1024×2048` AVIF（单帧 `150–237 ms`，累计 `3,503 ms`）。
 - **解决**：
   1. `sw.js` 接入 **Cache API（`qc-avfp-${PAK_VERSION}`）** 持久化缓存每张已合成的 AVFP 结果，同时 WebP 编码质量调为 `0.88` 提速，二次命中 `< 1 ms`。
-  2. `shell.js` 新增 `initImageDecodeOptimizer()`：通过 `MutationObserver` 给游戏内所有 `<img>` 强制加 `decoding="async"`，并维护一个 24 张立绘/场景的 `Image()` + `.decode()` LRU 常驻池，防止 Firefox 回收首页立绘解码位图。
+  2. `shell.js` 新增 `initImageDecodeOptimizer()`：通过 `MutationObserver` 给游戏内所有 `<img>` 强制加 `decoding="async"`，并维护一个 24 张立绘/场景的 `Image()` + `.decode()` LRU 常驻池。
+  3. **关键（Gecko 专治）**：`web/shell.css` 对 `.character .character_image .image` 和 `.scene_image` 加上 `will-change: transform;`。原游戏菜单卡片 hover 会做 `transform: scale(1.5) → scale(1.4)` 过渡，Firefox/Gecko 在未提升独立 WebRender 图层时，会对过渡的每一中间帧按新缩放像素尺寸重新软解一遍 `1024×2048` AVIF（单次 hover 触发 4 次 `126–167 ms` `Image Paint`！）；加上 `will-change: transform` 后整段缩放完全交给 GPU 合成器执行，不再触发主线程重解。
 
 ---
 

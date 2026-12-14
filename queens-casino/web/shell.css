@@ -17,6 +17,13 @@ body.qc-web-scaled {
   will-change: transform;
 }
 
+/* Prevent Firefox/Gecko from re-decoding 1024x2048 AVIF sprites on every frame of CSS scale() hover transitions */
+.character .character_image .image,
+.scene_image {
+  will-change: transform;
+  transform-style: flat;
+}
+
 /* Root container outside .game_frame */
 #qc-web-root {
   position: fixed;
