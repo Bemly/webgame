@@ -1,0 +1,385 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index f0c9339..936edf5 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -83,8 +83,9 @@ target_link_libraries(urge-core PUBLIC
+ 
+ target_link_libraries(urge-core PRIVATE urge-monocypher urge-ini-encoding)
+ 
++target_link_libraries(urge-core PUBLIC dav1d libavif)
+ if(URGE_ENABLE_VIDEO)
+-  target_link_libraries(urge-core PUBLIC dav1d libwebm)
++  target_link_libraries(urge-core PUBLIC libwebm)
+ endif()
+ 
+ # The native backend is libcurl, which also carries the WebSocket transport.  On
+diff --git a/core/canvas/avif_loader.cc b/core/canvas/avif_loader.cc
+new file mode 100644
+index 0000000..8f91f62
+--- /dev/null
++++ b/core/canvas/avif_loader.cc
+@@ -0,0 +1,228 @@
++#include "core/canvas/avif_loader.h"
++
++#include <SDL3_image/SDL_image.h>
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstring>
++#include <list>
++#include <utility>
++#include <vector>
++
++#include "avif/avif.h"
++#include "core/system/filesystem.h"
++
++// libavif is built without libyuv; provide a stub for scaled-image helper used only by gainmaps/scaled alpha.
++extern "C" avifResult avifImageScaleWithLimit(avifImage*, uint32_t, uint32_t, uint32_t, uint32_t, avifDiagnostics*) {
++  return AVIF_RESULT_NOT_IMPLEMENTED;
++}
++
++namespace urge {
++namespace {
++
++std::string LowerExt(std::string ext) {
++  std::transform(ext.begin(), ext.end(), ext.begin(),
++                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++  return ext;
++}
++
++bool ReadAllStream(SDL_IOStream* stream, std::vector<uint8_t>* out) {
++  size_t sz = 0;
++  void* raw = SDL_LoadFile_IO(stream, &sz, true);
++  if (!raw || sz == 0) {
++    if (raw) SDL_free(raw);
++    return false;
++  }
++  out->assign(static_cast<const uint8_t*>(raw),
++              static_cast<const uint8_t*>(raw) + sz);
++  SDL_free(raw);
++  return true;
++}
++
++SDL_Surface* DecodeAvifMemory(const uint8_t* data, size_t size) {
++  avifDecoder* decoder = avifDecoderCreate();
++  if (!decoder) return nullptr;
++  decoder->strictFlags = AVIF_STRICT_DISABLED;
++  decoder->maxThreads = 1;
++
++  avifResult res = avifDecoderSetIOMemory(decoder, data, size);
++  if (res != AVIF_RESULT_OK) {
++    avifDecoderDestroy(decoder);
++    return nullptr;
++  }
++  res = avifDecoderParse(decoder);
++  if (res != AVIF_RESULT_OK) {
++    avifDecoderDestroy(decoder);
++    return nullptr;
++  }
++  res = avifDecoderNextImage(decoder);
++  if (res != AVIF_RESULT_OK) {
++    avifDecoderDestroy(decoder);
++    return nullptr;
++  }
++
++  avifRGBImage rgb;
++  avifRGBImageSetDefaults(&rgb, decoder->image);
++  rgb.format = AVIF_RGB_FORMAT_RGBA;
++  rgb.depth = 8;
++
++  SDL_Surface* surface = SDL_CreateSurface(
++      static_cast<int>(rgb.width),
++      static_cast<int>(rgb.height),
++      SDL_PIXELFORMAT_RGBA32);
++  if (!surface) {
++    avifDecoderDestroy(decoder);
++    return nullptr;
++  }
++
++  rgb.pixels = static_cast<uint8_t*>(surface->pixels);
++  rgb.rowBytes = static_cast<uint32_t>(surface->pitch);
++  res = avifImageYUVToRGB(decoder->image, &rgb);
++  avifDecoderDestroy(decoder);
++
++  if (res != AVIF_RESULT_OK) {
++    SDL_DestroySurface(surface);
++    return nullptr;
++  }
++  return surface;
++}
++
++std::string ExtOfPath(const std::string& path) {
++  auto dot = path.find_last_of('.');
++  if (dot == std::string::npos || dot + 1 >= path.size()) return "";
++  return LowerExt(path.substr(dot + 1));
++}
++
++// Small LRU cache of decoded RGBA32 base surfaces for AVFD chains (inspired by
++// queens-casino Pitfall #13: avoids re-decoding the same base AVIF on every
++// consecutive CG expression/frame switch).
++constexpr size_t kBaseCacheMax = 8;
++std::list<std::pair<std::string, SDL_Surface*>>& BaseCache() {
++  static std::list<std::pair<std::string, SDL_Surface*>> cache;
++  return cache;
++}
++
++SDL_Surface* GetCachedBaseCopy(const std::string& path) {
++  auto& cache = BaseCache();
++  for (auto it = cache.begin(); it != cache.end(); ++it) {
++    if (it->first == path) {
++      cache.splice(cache.begin(), cache, it);
++      return SDL_DuplicateSurface(it->second);
++    }
++  }
++  return nullptr;
++}
++
++void PutCachedBase(const std::string& path, SDL_Surface* rgba_surf) {
++  if (!rgba_surf) return;
++  SDL_Surface* copy = SDL_DuplicateSurface(rgba_surf);
++  if (!copy) return;
++  auto& cache = BaseCache();
++  for (auto it = cache.begin(); it != cache.end(); ++it) {
++    if (it->first == path) {
++      SDL_DestroySurface(it->second);
++      cache.erase(it);
++      break;
++    }
++  }
++  cache.emplace_front(path, copy);
++  while (cache.size() > kBaseCacheMax) {
++    SDL_DestroySurface(cache.back().second);
++    cache.pop_back();
++  }
++}
++
++SDL_Surface* DecodeAvfdMemory(const uint8_t* data, size_t size, int depth) {
++  if (depth > 4 || size < 8 || std::memcmp(data, "AVFD", 4) != 0)
++    return nullptr;
++
++  uint32_t base_len =
++      static_cast<uint32_t>(data[4]) |
++      (static_cast<uint32_t>(data[5]) << 8) |
++      (static_cast<uint32_t>(data[6]) << 16) |
++      (static_cast<uint32_t>(data[7]) << 24);
++  if (8u + base_len >= size) return nullptr;
++
++  std::string base_path(reinterpret_cast<const char*>(data + 8), base_len);
++  const uint8_t* diff_data = data + 8 + base_len;
++  size_t diff_size = size - (8 + base_len);
++
++  SDL_Surface* base_surf = GetCachedBaseCopy(base_path);
++  if (!base_surf) {
++    ExceptionState base_exc;
++    SDL_IOStream* base_stream = IOService::Get().OpenReadRaw(base_exc, base_path);
++    if (base_exc.HadException() || !base_stream) return nullptr;
++
++    std::string base_ext = ExtOfPath(base_path);
++    if (base_ext == "avfd") {
++      std::vector<uint8_t> bbuf;
++      if (ReadAllStream(base_stream, &bbuf))
++        base_surf = DecodeAvfdMemory(bbuf.data(), bbuf.size(), depth + 1);
++    } else {
++      base_surf = LoadSurfaceWithAvif(base_stream, base_ext);
++    }
++    if (!base_surf) return nullptr;
++
++    if (base_surf->format != SDL_PIXELFORMAT_RGBA32) {
++      SDL_Surface* conv = SDL_ConvertSurface(base_surf, SDL_PIXELFORMAT_RGBA32);
++      SDL_DestroySurface(base_surf);
++      if (!conv) return nullptr;
++      base_surf = conv;
++    }
++    PutCachedBase(base_path, base_surf);
++  }
++
++  SDL_Surface* diff_surf = DecodeAvifMemory(diff_data, diff_size);
++  if (!diff_surf) {
++    SDL_DestroySurface(base_surf);
++    return nullptr;
++  }
++
++  // Composite diff overlay onto base: replace pixels proportionally to diff alpha.
++  // For changed pixels (alpha==255) this overwrites RGB+A; for unchanged (alpha==0) keeps base.
++  const int w = std::min(base_surf->w, diff_surf->w);
++  const int h = std::min(base_surf->h, diff_surf->h);
++  for (int y = 0; y < h; ++y) {
++    uint8_t* dst = static_cast<uint8_t*>(base_surf->pixels) + y * base_surf->pitch;
++    const uint8_t* src = static_cast<const uint8_t*>(diff_surf->pixels) + y * diff_surf->pitch;
++    for (int x = 0; x < w; ++x) {
++      const uint8_t a = src[3];
++      if (a == 255) {
++        dst[0] = src[0];
++        dst[1] = src[1];
++        dst[2] = src[2];
++        dst[3] = 255;
++      } else if (a > 0) {
++        const uint32_t inv = 255 - a;
++        dst[0] = static_cast<uint8_t>((src[0] * a + dst[0] * inv + 127) / 255);
++        dst[1] = static_cast<uint8_t>((src[1] * a + dst[1] * inv + 127) / 255);
++        dst[2] = static_cast<uint8_t>((src[2] * a + dst[2] * inv + 127) / 255);
++        dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255, a + (dst[3] * inv + 127) / 255));
++      }
++      dst += 4;
++      src += 4;
++    }
++  }
++
++  SDL_DestroySurface(diff_surf);
++  return base_surf;
++}
++
++}  // namespace
++
++SDL_Surface* LoadSurfaceWithAvif(SDL_IOStream* stream, const std::string& ext) {
++  const std::string low = LowerExt(ext);
++  if (low == "avif") {
++    std::vector<uint8_t> buf;
++    if (!ReadAllStream(stream, &buf)) return nullptr;
++    return DecodeAvifMemory(buf.data(), buf.size());
++  }
++  if (low == "avfd") {
++    std::vector<uint8_t> buf;
++    if (!ReadAllStream(stream, &buf)) return nullptr;
++    return DecodeAvfdMemory(buf.data(), buf.size(), 0);
++  }
++  return IMG_LoadTyped_IO(stream, true, ext.c_str());
++}
++
++}  // namespace urge
+diff --git a/core/canvas/avif_loader.h b/core/canvas/avif_loader.h
+new file mode 100644
+index 0000000..44b0821
+--- /dev/null
++++ b/core/canvas/avif_loader.h
+@@ -0,0 +1,17 @@
++#ifndef URGE_CORE_CANVAS_AVIF_LOADER_H_
++#define URGE_CORE_CANVAS_AVIF_LOADER_H_
++
++#include <SDL3/SDL_iostream.h>
++#include <SDL3/SDL_surface.h>
++#include <string>
++
++namespace urge {
++
++// Loads an SDL_Surface from stream, adding native AVIF (via libavif + dav1d)
++// and AVFD (base image + alpha-masked AVIF diff overlay) support on top of
++// SDL3_image. Always closes `stream`.
++SDL_Surface* LoadSurfaceWithAvif(SDL_IOStream* stream, const std::string& ext);
++
++}  // namespace urge
++
++#endif  // URGE_CORE_CANVAS_AVIF_LOADER_H_
+diff --git a/core/canvas/bitmap.cc b/core/canvas/bitmap.cc
+index a6a1753..f57c3b7 100644
+--- a/core/canvas/bitmap.cc
++++ b/core/canvas/bitmap.cc
+@@ -21,6 +21,7 @@
+ // SOFTWARE.
+ 
+ #include "core/canvas/bitmap.h"
++#include "core/canvas/avif_loader.h"
+ 
+ #include "core/common/logger.h"
+ 
+@@ -176,8 +177,7 @@ Bitmap::Bitmap(URGE_EXCEPT, std::string filename)
+ 
+   IOService::Get().OpenRead(exception_state, filename,
+                             [&](SDL_IOStream* stream, const std::string& ext) {
+-                              image =
+-                                  IMG_LoadTyped_IO(stream, true, ext.c_str());
++                              image = LoadSurfaceWithAvif(stream, ext);
+                               return !!image;
+                             });
+ 
+diff --git a/core/canvas/image.cc b/core/canvas/image.cc
+index f8c7113..6a7992b 100644
+--- a/core/canvas/image.cc
++++ b/core/canvas/image.cc
+@@ -21,6 +21,7 @@
+ // SOFTWARE.
+ 
+ #include "core/canvas/image.h"
++#include "core/canvas/avif_loader.h"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -58,8 +59,7 @@ Image::Image(int32_t width, int32_t height)
+ Image::Image(URGE_EXCEPT, std::string filename) {
+   IOService::Get().OpenRead(exception_state, filename,
+                             [&](SDL_IOStream* stream, const std::string& ext) {
+-                              image_ =
+-                                  IMG_LoadTyped_IO(stream, true, ext.c_str());
++                              image_ = LoadSurfaceWithAvif(stream, ext);
+                               return !!image_;
+                             });
+ 
+diff --git a/third_party/CMakeLists.txt b/third_party/CMakeLists.txt
+index e2fea8a..a198acb 100644
+--- a/third_party/CMakeLists.txt
++++ b/third_party/CMakeLists.txt
+@@ -349,19 +349,16 @@ if(WIN32)
+   add_subdirectory(libffi)
+ endif()
+ 
+-if(URGE_ENABLE_VIDEO)
+-  # dav1d compiles its thirteen `*_tmpl.c` sources once per bit depth, so
+-  # dropping the 16-bit build removes thirteen translation units -- about a
+-  # tenth of what dav1d costs.  It also drops 10- and 12-bit AV1, so it is a
+-  # switch rather than the default: a video that decodes today should not stop
+-  # decoding because someone wanted a slightly faster build.
+-  option(URGE_VIDEO_AV1_8BIT_ONLY
+-    "Build dav1d for 8-bit video only (drops 10/12-bit AV1)" OFF)
+-  if(URGE_VIDEO_AV1_8BIT_ONLY)
+-    set(DAV1D_BITDEPTHS 8 CACHE STRING "enabled bitdepths" FORCE)
+-  endif()
++# Always build dav1d (8-bit on Emscripten when video is off) + libavif for native AVIF/AVFD decoding.
++option(URGE_VIDEO_AV1_8BIT_ONLY
++  "Build dav1d for 8-bit video only (drops 10/12-bit AV1)" OFF)
++if(URGE_VIDEO_AV1_8BIT_ONLY)
++  set(DAV1D_BITDEPTHS 8 CACHE STRING "enabled bitdepths" FORCE)
++endif()
++add_subdirectory(dav1d)
++include(cmake/libavif.cmake)
+ 
+-  add_subdirectory(dav1d)
++if(URGE_ENABLE_VIDEO)
+   add_subdirectory(webm)
+ endif()
+ 
+diff --git a/third_party/cmake/libavif.cmake b/third_party/cmake/libavif.cmake
+new file mode 100644
+index 0000000..661d81a
+--- /dev/null
++++ b/third_party/cmake/libavif.cmake
+@@ -0,0 +1,30 @@
++# Minimal static libavif target reusing URGE's in-tree dav1d decoder.
++set(_AVIF_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/libavif")
++
++add_library(libavif STATIC
++  "${_AVIF_ROOT}/src/alpha.c"
++  "${_AVIF_ROOT}/src/avif.c"
++  "${_AVIF_ROOT}/src/colr.c"
++  "${_AVIF_ROOT}/src/colrconvert.c"
++  "${_AVIF_ROOT}/src/diag.c"
++  "${_AVIF_ROOT}/src/exif.c"
++  "${_AVIF_ROOT}/src/gainmap.c"
++  "${_AVIF_ROOT}/src/io.c"
++  "${_AVIF_ROOT}/src/mem.c"
++  "${_AVIF_ROOT}/src/obu.c"
++  "${_AVIF_ROOT}/src/properties.c"
++  "${_AVIF_ROOT}/src/rawdata.c"
++  "${_AVIF_ROOT}/src/read.c"
++  "${_AVIF_ROOT}/src/reformat.c"
++  "${_AVIF_ROOT}/src/reformat_libsharpyuv.c"
++  "${_AVIF_ROOT}/src/reformat_libyuv.c"
++  "${_AVIF_ROOT}/src/stream.c"
++  "${_AVIF_ROOT}/src/utils.c"
++  "${_AVIF_ROOT}/src/write.c"
++  "${_AVIF_ROOT}/src/codec_dav1d.c"
++)
++
++target_include_directories(libavif PUBLIC "${_AVIF_ROOT}/include")
++target_compile_definitions(libavif PRIVATE AVIF_CODEC_DAV1D=1)
++target_link_libraries(libavif PUBLIC dav1d)
++unset(_AVIF_ROOT)

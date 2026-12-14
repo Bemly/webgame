@@ -2,3 +2,6 @@
 	path = softpal/upstream/softpal-rs
 	url = https://github.com/xmoezzz/softpal-rs.git
 	branch = main
+[submodule "RGSS/blacksouls/urge/upstream/urge"]
+	path = RGSS/blacksouls/urge/upstream/urge
+	url = https://github.com/Admenri/urge.git
