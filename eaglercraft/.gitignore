@@ -1,0 +1,5 @@
+# .xip 单文件打包产物（python3 tools/pack_xip.py 重新生成，53 MB 不入库）
+/dist-pak/
+
+# 本地 HTTPS 证书（含私钥，按机器生成）
+/web/.certs/
