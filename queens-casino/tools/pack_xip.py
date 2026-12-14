@@ -91,12 +91,13 @@ SW_JS_TEMPLATE = r"""/* Queens Casino QPK2 (.xip) Range + Brotli + AVFP Service 
 'use strict';
 
 const DEFAULT_PAK = __PAK_NAME_JSON__;
+const PAK_VERSION = __PAK_VERSION_JSON__;
 const MAGIC = 'QPK2';
 const METHOD_RAW = 0;
 const METHOD_BROTLI = 2;
 const METHOD_AVFP = 3;
 
-let pakUrl = new URL(DEFAULT_PAK, self.registration.scope).href;
+let pakUrl = new URL(DEFAULT_PAK + '?v=' + PAK_VERSION, self.registration.scope).href;
 let indexPromise = null;
 let indexMap = null;
 
@@ -302,7 +303,7 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
     <title>Queens v1.4.0</title>
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' https: http: data: blob:; font-src 'self' data:;" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="icon" id="qc-pak-favicon" href="data:," />
     <style id="qc-pak-boot-style">
       #qc-pak-loader {
         position: fixed; inset: 0; display: flex; flex-direction: column;
@@ -384,11 +385,20 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
               setTimeout(resolve, 1500);
             });
           }
-          const worker = navigator.serviceWorker.controller || reg.active;
-          if (!worker) {
-            location.reload();
-            return;
+          if (!navigator.serviceWorker.controller) {
+            // Hard refresh (Ctrl/Cmd+Shift+R) bypasses Service Worker; do one normal navigation
+            const key = 'qc_sw_reloaded';
+            if (!sessionStorage.getItem(key)) {
+              sessionStorage.setItem(key, '1');
+              statusEl.textContent = '正在重新挂载 Service Worker…';
+              location.replace(location.href);
+              return;
+            }
+            sessionStorage.removeItem(key);
+            throw new Error('Service Worker 未能接管当前页面（请使用普通刷新而非强制刷新 Ctrl/Cmd+Shift+R）');
           }
+          sessionStorage.removeItem('qc_sw_reloaded');
+          const worker = navigator.serviceWorker.controller;
 
           const params = new URLSearchParams(location.search);
           const customPak = params.get('pak');
@@ -401,6 +411,8 @@ INDEX_HTML_TEMPLATE = """<!doctype html>
             throw new Error((res && res.error) || '无法读取资源包索引');
           }
 
+          const fav = document.getElementById('qc-pak-favicon');
+          if (fav) { fav.type = 'image/png'; fav.href = './favicon.png'; }
           statusEl.textContent = '索引就绪（' + res.count + ' 个资源），正在启动游戏…';
           await Promise.all([loadCss('./web/shell.css'), loadCss('__CSS_PATH__')]);
           if (__HAS_PINNED__) {
@@ -786,7 +798,11 @@ def pack_xip(
         for blob in blob_list:
             out.write(blob)
 
-    sw_text = SW_JS_TEMPLATE.replace("__PAK_NAME_JSON__", json.dumps(pak_name))
+    pak_sha12 = hashlib.sha256(pak_path.read_bytes()).hexdigest()[:12]
+    sw_text = (
+        SW_JS_TEMPLATE.replace("__PAK_NAME_JSON__", json.dumps(pak_name))
+        .replace("__PAK_VERSION_JSON__", json.dumps(pak_sha12))
+    )
     (out_dir / "sw.js").write_text(sw_text, encoding="utf-8")
 
     html_text = (
