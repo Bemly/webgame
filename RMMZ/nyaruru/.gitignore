@@ -1,0 +1,8 @@
+raw/
+staged/
+compress_cache/
+dist-pak/
+unused-assets/
+*.xip
+.DS_Store
+__pycache__/
