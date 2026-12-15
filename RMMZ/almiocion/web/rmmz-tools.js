@@ -21,6 +21,7 @@
       keepAspect: true,
       pixelated: false,
       mobileMode: isCoarsePointer(),
+      rotation: 0,
     };
     try {
       return Object.assign(defaults, JSON.parse(localStorage.getItem(PREF_KEY) || "{}"));
@@ -31,6 +32,9 @@
   const prefs = loadPrefs();
   function savePrefs() {
     try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch {}
+  }
+  function getGameCanvas() {
+    return document.getElementById("GameCanvas") || document.getElementById("gameCanvas");
   }
 
   // === Cheat State ===
@@ -117,7 +121,7 @@
       --rm-border: rgba(255, 255, 255, 0.22);
       --rm-accent: #c83e3e;
     }
-    #gameCanvas.pixelated {
+    #gameCanvas.pixelated, #GameCanvas.pixelated {
       image-rendering: pixelated !important;
       image-rendering: crisp-edges !important;
     }
@@ -392,6 +396,7 @@
     <button id="rmmz-btn-cheat" type="button" title="打开金手指 / 变速 / 传送">⚡ 金手指</button>
     <button id="rmmz-btn-res" type="button" title="分辨率与画面设置">⚙ 分辨率</button>
     <button id="rmmz-btn-mobile" type="button" title="切换手机触屏按键">📱 手机</button>
+    <button id="rmmz-btn-rot" type="button" title="旋转屏幕 (0/90/180/270°)">🔄 旋转</button>
     <button id="rmmz-btn-export" type="button" title="导出浏览器存档">导出存档</button>
     <button id="rmmz-btn-import" type="button" title="导入存档 JSON">导入存档</button>
     <button id="rmmz-btn-fs" type="button" title="全屏">全屏</button>
@@ -867,8 +872,22 @@
   }
 
   let lastAppliedRes = "";
+  const btnRot = document.getElementById("rmmz-btn-rot");
+  function updateRotBtn() {
+    const r = ((Number(prefs.rotation) || 0) % 360 + 360) % 360;
+    btnRot.textContent = r ? `🔄 ${r}°` : "🔄 旋转";
+    btnRot.classList.toggle("active", r !== 0);
+  }
+  updateRotBtn();
+  btnRot.addEventListener("click", () => {
+    prefs.rotation = (((Number(prefs.rotation) || 0) + 90) % 360);
+    savePrefs();
+    updateRotBtn();
+    applyResolution();
+  });
+
   function applyResolution() {
-    const canvas = document.getElementById("gameCanvas");
+    const canvas = getGameCanvas();
     if (!canvas || typeof Graphics === "undefined") return;
     const [wantW, wantH] = computeTargetDims();
     const engW = prefs.nativeResize ? wantW : NATIVE_W;
@@ -883,8 +902,10 @@
       } catch {}
     }
 
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const rot = ((Number(prefs.rotation) || 0) % 360 + 360) % 360;
+    const swapped = (rot === 90 || rot === 270);
+    const vw = swapped ? window.innerHeight : window.innerWidth;
+    const vh = swapped ? window.innerWidth : window.innerHeight;
     let dispW = wantW;
     let dispH = wantH;
     if (prefs.preset === "fit") {
@@ -916,9 +937,27 @@
     const h = Math.max(1, Math.round(dispH));
     canvas.style.width = w + "px";
     canvas.style.height = h + "px";
+    if (rot !== 0) {
+      canvas.style.position = "fixed";
+      canvas.style.left = "50%";
+      canvas.style.top = "50%";
+      canvas.style.right = "auto";
+      canvas.style.bottom = "auto";
+      canvas.style.margin = "0";
+      canvas.style.transformOrigin = "center center";
+      canvas.style.transform = `translate(-50%, -50%) rotate(${rot}deg)`;
+    } else if (canvas.style.transform) {
+      canvas.style.position = "";
+      canvas.style.left = "";
+      canvas.style.top = "";
+      canvas.style.right = "";
+      canvas.style.bottom = "";
+      canvas.style.margin = "";
+      canvas.style.transform = "";
+    }
     canvas.classList.toggle("pixelated", !!prefs.pixelated);
     customGrid.classList.toggle("show", prefs.preset === "custom");
-    resMeta.textContent = `引擎内部 ${Graphics.width}×${Graphics.height} → 显示 ${w}×${h} (窗口 ${vw}×${vh})`;
+    resMeta.textContent = `引擎内部 ${Graphics.width}×${Graphics.height} → 显示 ${w}×${h}${rot ? " 旋转" + rot + "°" : ""} (窗口 ${window.innerWidth}×${window.innerHeight})`;
   }
 
   for (const el of [resPresetEl, chkNative, chkAspect, chkPixel, customWEl, customHEl]) {
@@ -1016,13 +1055,17 @@
     setGameInput("shift", dashToggle);
   });
 
-  // === Save Export / Import (localforage) ===
+  // === Save Export / Import (localforage for RMMZ, localStorage for RMMV) ===
   document.getElementById("rmmz-btn-export").addEventListener("click", async () => {
-    if (typeof localforage === "undefined") return alert("localforage 未加载");
-    const keys = await localforage.keys();
     const dump = {};
-    for (const k of keys) {
-      dump[k] = await localforage.getItem(k);
+    if (typeof localforage !== "undefined") {
+      const keys = await localforage.keys();
+      for (const k of keys) dump[k] = await localforage.getItem(k);
+    } else {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k !== PREF_KEY) dump[k] = localStorage.getItem(k);
+      }
     }
     const blob = new Blob([JSON.stringify(dump)], { type: "application/json" });
     const a = document.createElement("a");
@@ -1036,11 +1079,13 @@
   document.getElementById("rmmz-btn-import").addEventListener("click", () => importInput.click());
   importInput.addEventListener("change", async () => {
     const file = importInput.files && importInput.files[0];
-    if (!file || typeof localforage === "undefined") return;
+    if (!file) return;
     try {
       const dump = JSON.parse(await file.text());
-      for (const [k, v] of Object.entries(dump)) {
-        await localforage.setItem(k, v);
+      if (typeof localforage !== "undefined") {
+        for (const [k, v] of Object.entries(dump)) await localforage.setItem(k, v);
+      } else {
+        for (const [k, v] of Object.entries(dump)) localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v));
       }
       alert("存档导入成功，即将刷新页面。");
       location.reload();
@@ -1054,11 +1099,11 @@
   setInterval(() => {
     try {
       installGameHooks();
-      if (document.getElementById("gameCanvas") && typeof Graphics !== "undefined") {
-        if (prefs.preset !== "fit" || prefs.pixelated || prefs.nativeResize) {
+      const c = getGameCanvas();
+      if (c && typeof Graphics !== "undefined") {
+        if (prefs.preset !== "fit" || prefs.pixelated || prefs.nativeResize || (Number(prefs.rotation) || 0) !== 0) {
           applyResolution();
         } else {
-          const c = document.getElementById("gameCanvas");
           resMeta.textContent = `引擎内部 ${Graphics.width}×${Graphics.height} → 显示 ${c.style.width || "auto"}×${c.style.height || "auto"}`;
         }
       }
