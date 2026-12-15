@@ -443,7 +443,9 @@ def main() -> int:
 
     t0 = time.time()
     avif_dir = CACHE / f"avif_s{args.speed}"
+    audio_opus_cache = CACHE / "audio_opus"
     audio_cache = CACHE / "audio"
+    fonts_cache = CACHE / "fonts"
     manifest = json.loads((CACHE / "manifest.json").read_text("utf-8"))
 
     # Collect all staged files + web/rmmz-tools.js
@@ -536,12 +538,65 @@ def main() -> int:
             stats["raw"] += 1
             continue
 
-        # Compressed BGM/BGS audio
-        if rel.startswith(("audio/bgm/", "audio/bgs/")):
+        # Patch js/rmmz_core.js so Ogg Opus (OpusHead/OpusTags) also parses LOOPSTART/LOOPLENGTH
+        if rel == "js/rmmz_core.js":
+            core_js = orig.decode("utf-8", errors="replace")
+            old_vorb = """            if (this._readFourCharacters(view, index + 1) === "vorb") {
+                const headerType = view.getUint8(index);
+                if (headerType === 1) {
+                    this._sampleRate = view.getUint32(index + 12, true);
+                } else if (headerType === 3) {
+                    this._readMetaData(view, index, size);
+                }
+                vorbisHeaderFound = true;
+            }"""
+            new_vorb = """            if (this._readFourCharacters(view, index + 1) === "vorb") {
+                const headerType = view.getUint8(index);
+                if (headerType === 1) {
+                    this._sampleRate = view.getUint32(index + 12, true);
+                } else if (headerType === 3) {
+                    this._readMetaData(view, index, size);
+                }
+                vorbisHeaderFound = true;
+            } else if (this._readFourCharacters(view, index) === "Opus") {
+                const tag = this._readFourCharacters(view, index + 4);
+                if (tag === "Head") {
+                    this._sampleRate = 48000;
+                } else if (tag === "Tags") {
+                    this._readMetaData(view, index, size);
+                }
+                vorbisHeaderFound = true;
+            }"""
+            if old_vorb in core_js:
+                core_js = core_js.replace(old_vorb, new_vorb, 1)
+                orig = core_js.encode("utf-8")
+            brotli_jobs.append((rel, orig, MIME_MAP[".js"]))
+            continue
+
+        # Subsetted fonts (still Brotli-11 compressed)
+        if rel.startswith("fonts/"):
+            fc = fonts_cache / p.name
+            if fc.is_file() and fc.stat().st_size < len(orig):
+                orig = fc.read_bytes()
+            if ext in BROTLI_EXTS and len(orig) >= 128:
+                brotli_jobs.append((rel, orig, MIME_MAP.get(ext, "application/octet-stream")))
+            else:
+                items.append((rel, orig, MIME_MAP.get(ext, "application/octet-stream"), METHOD_RAW, None))
+                stats["raw"] += 1
+            continue
+
+        # Compressed audio (prefer Ogg Opus, fallback to Vorbis cache)
+        if rel.startswith("audio/"):
             sub_rel = rel[len("audio/"):]
-            ac = audio_cache / sub_rel
-            if ac.is_file() and ac.stat().st_size < len(orig):
-                items.append((rel, ac.read_bytes(), "audio/ogg", METHOD_RAW, None))
+            ac_opus = audio_opus_cache / sub_rel
+            ac_vorb = audio_cache / sub_rel
+            chosen = None
+            if ac_opus.is_file() and ac_opus.stat().st_size < len(orig):
+                chosen = ac_opus
+            elif ac_vorb.is_file() and ac_vorb.stat().st_size < len(orig):
+                chosen = ac_vorb
+            if chosen is not None:
+                items.append((rel, chosen.read_bytes(), "audio/ogg", METHOD_RAW, None))
                 stats["audio"] += 1
                 continue
 
