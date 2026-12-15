@@ -23,3 +23,7 @@ __pycache__/
 # 探针 / 音频诊断产物（本地复现用，不入库）
 /softpal/audio-check/
 /softpal/audio-out/
+
+# Vue 2DS LL Hub 依赖与构建产物
+/vue/node_modules/
+/vue/dist/

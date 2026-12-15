@@ -1,0 +1,13 @@
+{
+  "_source": "DS-Homebrew/TWiLightMenu (3dsmenu open-source sound bank, GPLv3)",
+  "boot": "startup.wav",
+  "cursor": "select.wav",
+  "select": "select.wav",
+  "launch": "launch.wav",
+  "back": "back.wav",
+  "zoom": "switch.wav",
+  "lid_open": "lidopen.wav",
+  "lid_close": "lidclose.wav",
+  "wrong": "wrong.wav",
+  "bgm": "menu.mp3"
+}
