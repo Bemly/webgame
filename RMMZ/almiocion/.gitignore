@@ -1,0 +1,9 @@
+raw/
+staged/
+unused-assets/
+dist/
+dist-pak/
+compress_cache/
+__pycache__/
+*.pyc
+.DS_Store
