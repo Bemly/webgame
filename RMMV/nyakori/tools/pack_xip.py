@@ -429,6 +429,7 @@ BOOTSTRAP_HTML_TEMPLATE = r"""<!doctype html>
     msg.textContent = '索引就绪（' + res.count + ' 个资源），正在启动游戏…';
     await loadCss('fonts/gamefont.css');
     await loadScript('js/mrd.min.js');
+    await loadScript('rmmv-tools.js');
     if (document.readyState === 'complete' && typeof window.onload === 'function') {
       window.onload();
     }
@@ -551,6 +552,10 @@ def main() -> int:
 
         items.append((rel, orig, MIME_MAP.get(ext, "application/octet-stream"), METHOD_RAW, None))
         stats["raw"] += 1
+
+    # Add web/rmmv-tools.js
+    tools_js = (WEB / "rmmv-tools.js").read_bytes()
+    brotli_jobs.append(("rmmv-tools.js", tools_js, MIME_MAP[".js"]))
 
     print(f"[pack] Brotli-11 compressing {len(brotli_jobs)} text/font/data/wasm files...", flush=True)
 
