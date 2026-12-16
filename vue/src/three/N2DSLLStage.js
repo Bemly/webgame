@@ -356,6 +356,7 @@ export class N2DSLLStage {
       ]
     )
     homeBtn.position.set(-1.52, baseH + 0.044, 0.96)
+    homeBtn.rotation.y = Math.PI / 2
     this.consoleRoot.add(homeBtn)
     this._registerHwButton('home', homeBtn)
 
@@ -383,6 +384,7 @@ export class N2DSLLStage {
         [matteBlackBtnMat, capMat, matteBlackBtnMat]
       )
       btn.position.set(b.x, baseH + 0.062, b.z)
+      btn.rotation.y = Math.PI / 2
       btn.castShadow = true
       this.consoleRoot.add(btn)
       this._registerHwButton(b.key, btn)
